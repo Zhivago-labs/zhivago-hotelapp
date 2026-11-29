@@ -17,6 +17,8 @@ import {
   getTransferImpact,
   listLeadAssignees,
   leadEligibilityProblem,
+  autoDistributeLeads,
+  LEAD_DISTRIBUTION_ROLES,
   ELIGIBILITY_MESSAGES,
   ASSIGNMENT_SOURCE_LABELS,
   LEAD_STATUSES,
@@ -69,8 +71,10 @@ const TRANSITION_MESSAGES: Record<TransitionProblem, { status: number; error: st
   NOT_FORWARD: { status: 400, error: 'Transição não permitida.' },
 };
 
-function transferError(reason: EligibilityProblem | 'LEAD_NOT_FOUND' | 'REASON_REQUIRED') {
+function transferError(reason: EligibilityProblem | 'LEAD_NOT_FOUND' | 'REASON_REQUIRED' | 'ALREADY_ASSIGNED' | 'LEAD_CLOSED') {
   if (reason === 'LEAD_NOT_FOUND') return { status: 404, error: 'Lead não encontrado.' };
+  if (reason === 'ALREADY_ASSIGNED') return { status: 409, error: 'Outra pessoa já pegou esta oportunidade.' };
+  if (reason === 'LEAD_CLOSED') return { status: 409, error: 'Esta oportunidade já foi encerrada.' };
   if (reason === 'REASON_REQUIRED') return { status: 400, error: 'Informe o motivo da transferência.' };
   return { status: 400, error: ELIGIBILITY_MESSAGES[reason] };
 }
@@ -147,9 +151,18 @@ const QUEUE_REASON_LABELS: Record<string, string> = {
   LEGACY: 'Registro anterior sem responsável',
 };
 
+const QUEUE_MANAGE_ROLES = ['OWNER', 'ADMIN', 'MANAGER'];
+const QUEUE_PAGE_SIZE = 50;
+
+/**
+ * Fila "Sem responsável". Visível para a gestão, para o assistente (leitura) e para quem pode
+ * receber leads (corretores incluídos): todos veem a fila inteira da imobiliária — o corretor
+ * precisa ver para poder pegar. Quem pode o quê vai em `viewer`, decidido aqui e não no front.
+ */
 export async function getUnassignedQueue(request: FastifyRequest, reply: FastifyReply): Promise<void> {
   const membership = await workspaceMembership(request);
-  if (!membership || !WORKSPACE_READ_ALL.includes(membership.role)) {
+  const canRead = !!membership && (WORKSPACE_READ_ALL.includes(membership.role) || (LEAD_DISTRIBUTION_ROLES as readonly string[]).includes(membership.role));
+  if (!membership || !canRead) {
     return reply.status(403).send({ error: 'Sem permissão para ver a fila.' });
   }
   const parsed = leadFilterSchema
@@ -158,26 +171,47 @@ export async function getUnassignedQueue(request: FastifyRequest, reply: Fastify
     .safeParse(request.query);
   if (!parsed.success) return reply.status(400).send({ error: 'Filtros inválidos.' });
   const { page, ...filters } = parsed.data;
-  const where = await buildLeadWhere(membership, { ...filters, stage: 'ACTIVE', unassigned: 'true' });
-  const [total, items] = await prisma.$transaction([
+  // Escopo da organização inteira (não o da carteira do corretor): a fila é de todos.
+  const broadMember = { ...membership, role: 'OWNER' };
+  const where = await buildLeadWhere(broadMember, { ...filters, stage: 'ACTIVE', unassigned: 'true' });
+  const baseWhere = await buildLeadWhere(broadMember, { stage: 'ACTIVE', unassigned: 'true' });
+  const now = Date.now();
+  const hoursAgo = (h: number) => new Date(now - h * 3_600_000);
+  const [total, items, all, over1h, over24h, oldest] = await prisma.$transaction([
     prisma.lead.count({ where }),
     prisma.lead.findMany({
       where,
       orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
-      skip: (page - 1) * 50,
-      take: 50,
+      skip: (page - 1) * QUEUE_PAGE_SIZE,
+      take: QUEUE_PAGE_SIZE,
       select: {
         id: true, status: true, source: true, createdAt: true, queuedAt: true, queueReason: true, lastActivityAt: true,
         user: { select: { id: true, name: true, email: true, phone: true } },
         listing: { select: { id: true, name: true, operationType: true, building: { select: { id: true, name: true } } } },
       },
     }),
+    prisma.lead.count({ where: baseWhere }),
+    prisma.lead.count({ where: { AND: [baseWhere, { createdAt: { lte: hoursAgo(1) } }] } }),
+    prisma.lead.count({ where: { AND: [baseWhere, { createdAt: { lte: hoursAgo(24) } }] } }),
+    prisma.lead.findFirst({ where: baseWhere, orderBy: { createdAt: 'asc' }, select: { createdAt: true } }),
   ]);
-  const now = Date.now();
+  const problem = leadEligibilityProblem(membership, membership.organizationId);
   return reply.send({
     total,
     page,
-    limit: 50,
+    limit: QUEUE_PAGE_SIZE,
+    summary: {
+      total: all,
+      over1h,
+      over24h,
+      oldestHours: oldest ? (now - oldest.createdAt.getTime()) / 3_600_000 : null,
+    },
+    viewer: {
+      memberId: membership.id,
+      canManage: QUEUE_MANAGE_ROLES.includes(membership.role),
+      canClaim: problem === null,
+      claimBlockedReason: problem ? ELIGIBILITY_MESSAGES[problem] : null,
+    },
     items: items.map((item) => ({
       ...item,
       ageHours: (now - item.createdAt.getTime()) / 3_600_000,
@@ -233,19 +267,39 @@ export async function getTransferPreview(request: FastifyRequest, reply: Fastify
   return reply.send(await getTransferImpact(leadId));
 }
 
-/** Gestão assume uma oportunidade da fila para si (precisa ser elegível para receber leads). */
+/**
+ * "Pegar" uma oportunidade da fila para si. Vale para qualquer membro que possa receber leads
+ * (corretor, gerente, proprietário). A checagem "ainda sem responsável" acontece dentro da trava
+ * do lead: se duas pessoas clicam juntas, só a primeira leva — a outra recebe 409.
+ */
 export async function claimLeadHandler(request: FastifyRequest, reply: FastifyReply): Promise<void> {
-  const membership = (request as FastifyRequest & { orgMembership: { id: string; organizationId: string } }).orgMembership;
+  const membership = await workspaceMembership(request);
+  if (!membership) return reply.status(403).send({ error: 'Vínculo ativo necessário.' });
   const { id: leadId } = request.params as { id: string };
   const lead = await prisma.lead.findUnique({ where: { id: leadId } });
   if (!lead || lead.organizationId !== membership.organizationId) return reply.status(404).send({ error: 'Lead não encontrado.' });
-  if (await getCurrentAssignment(leadId)) return reply.status(409).send({ error: 'Esta oportunidade já tem responsável.' });
-  const result = await transferLead({ leadId, toMemberId: membership.id, changedByMemberId: membership.id, source: 'SELF_ASSIGNED' });
+  const result = await transferLead({ leadId, toMemberId: membership.id, changedByMemberId: membership.id, source: 'SELF_ASSIGNED', onlyIfUnassigned: true });
   if (!result.ok) {
     const { status, error } = transferError(result.reason);
     return reply.status(status).send({ error, code: result.reason });
   }
   return reply.status(201).send(result.assignment);
+}
+
+/** Distribui automaticamente a fila (selecionados ou todos, até 200) — só a gestão. */
+export async function autoDistributeHandler(request: FastifyRequest, reply: FastifyReply): Promise<void> {
+  const membership = (request as FastifyRequest & { orgMembership: { id: string; organizationId: string } }).orgMembership;
+  const parsed = z.object({ leadIds: z.array(z.string().min(1)).max(200).optional() }).safeParse(request.body ?? {});
+  if (!parsed.success) return reply.status(400).send({ error: 'Seleção inválida (até 200 oportunidades).' });
+  const result = await autoDistributeLeads({ organizationId: membership.organizationId, actorMemberId: membership.id, leadIds: parsed.data.leadIds });
+  const memberIds = [...new Set(result.results.flatMap((r) => (r.memberId ? [r.memberId] : [])))];
+  const members = await prisma.organizationMember.findMany({
+    where: { id: { in: memberIds } },
+    select: { id: true, user: { select: { name: true } } },
+  });
+  const perMember = members.map((m) => ({ memberId: m.id, name: m.user.name, count: result.results.filter((r) => r.memberId === m.id).length }));
+  const noEligible = result.results.some((r) => r.error === 'Ninguém elegível para receber agora.');
+  return reply.send({ assigned: result.assigned, considered: result.considered, perMember, noEligible });
 }
 
 /** Atribuição em lote, limitada à própria organização e a 50 oportunidades por vez. */

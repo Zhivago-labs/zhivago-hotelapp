@@ -441,7 +441,7 @@ export async function ensureLead(opts: EnsureLeadOptions): Promise<Lead> {
 
 export type TransferLeadResult =
   | { ok: true; assignment: { id: string; brokerId: string; assignedAt: Date }; changed: boolean }
-  | { ok: false; reason: 'LEAD_NOT_FOUND' | 'REASON_REQUIRED' | EligibilityProblem };
+  | { ok: false; reason: 'LEAD_NOT_FOUND' | 'REASON_REQUIRED' | 'ALREADY_ASSIGNED' | 'LEAD_CLOSED' | EligibilityProblem };
 
 /**
  * Atribuição manual / transferência / assumir da fila. Serializada por lead (trava a linha),
@@ -455,6 +455,7 @@ export async function transferLead({
   reason,
   moveOpenWork = false,
   source,
+  onlyIfUnassigned = false,
 }: {
   leadId: string;
   toMemberId: string;
@@ -462,11 +463,17 @@ export async function transferLead({
   reason?: string | undefined;
   moveOpenWork?: boolean;
   source?: LeadAssignmentSource;
+  /** "Pegar da fila": dentro da trava do lead, recusa se alguém já pegou ou se foi encerrado. */
+  onlyIfUnassigned?: boolean;
 }): Promise<TransferLeadResult> {
   return withRetry(() =>
     prisma.$transaction(async (tx): Promise<TransferLeadResult> => {
       const lead = await lockLead(tx, leadId);
       if (!lead) return { ok: false, reason: 'LEAD_NOT_FOUND' };
+      if (onlyIfUnassigned) {
+        if (isClosedStatus(lead.status)) return { ok: false, reason: 'LEAD_CLOSED' };
+        if (await getCurrentAssignment(leadId, tx)) return { ok: false, reason: 'ALREADY_ASSIGNED' };
+      }
 
       const member = await tx.organizationMember.findUnique({ where: { id: toMemberId } });
       const problem = leadEligibilityProblem(member, lead.organizationId);
@@ -486,6 +493,68 @@ export async function transferLead({
       return { ok: true, assignment: result.assignment, changed: result.changed };
     })
   );
+}
+
+const NO_ELIGIBLE_ERROR = 'Ninguém elegível para receber agora.';
+
+/**
+ * Distribuição automática da fila "Sem responsável", disparada pela gestão. Cada lead vai pela
+ * mesma hierarquia da entrada (principal do empreendimento → substituto → corretor do imóvel) e,
+ * se nenhum deles puder receber, pelo rodízio — mesmo com a imobiliária em modo manual, porque
+ * aqui a gestão pediu explicitamente para repartir. Um lead por transação (trava + cursor do
+ * rodízio juntos); lead que alguém pegou nesse meio-tempo ou que foi encerrado é pulado.
+ */
+export async function autoDistributeLeads({
+  organizationId,
+  actorMemberId,
+  leadIds,
+  limit = 200,
+}: {
+  organizationId: string;
+  actorMemberId: string;
+  leadIds?: string[] | undefined;
+  limit?: number;
+}) {
+  const candidates = await prisma.lead.findMany({
+    where: {
+      organizationId,
+      status: { notIn: CLOSED_LEAD_STATUSES },
+      assignments: { none: { unassignedAt: null } },
+      ...(leadIds?.length ? { id: { in: leadIds } } : {}),
+    },
+    orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+    take: limit,
+    select: { id: true },
+  });
+
+  type Outcome = { leadId: string; ok: boolean; memberId?: string; source?: LeadAssignmentSource; error?: string };
+  const results: Outcome[] = [];
+  for (const { id } of candidates) {
+    const outcome = await withRetry(() =>
+      prisma.$transaction(async (tx): Promise<Outcome> => {
+        const lead = await lockLead(tx, id);
+        if (!lead || isClosedStatus(lead.status)) return { leadId: id, ok: false, error: 'Encerrada no meio-tempo.' };
+        if (await getCurrentAssignment(id, tx)) return { leadId: id, ok: false, error: 'Alguém já assumiu.' };
+        const listing = await tx.listing.findUnique({ where: { id: lead.listingId }, select: { id: true, agentId: true, buildingId: true } });
+        const assignee = listing
+          ? await resolveLeadAssignee(listing, { id: organizationId, leadDistributionMode: 'ROUND_ROBIN' }, { tx })
+          : null;
+        if (!assignee) return { leadId: id, ok: false, error: NO_ELIGIBLE_ERROR };
+        await assignLeadTx(tx, {
+          lead,
+          brokerMemberId: assignee.memberId,
+          assignedByMemberId: actorMemberId,
+          source: assignee.source,
+          reason: 'Distribuição automática da fila',
+        });
+        return { leadId: id, ok: true, memberId: assignee.memberId, source: assignee.source };
+      })
+    );
+    results.push(outcome);
+    // Sem ninguém elegível agora, os próximos também não terão: para cedo.
+    if (outcome.error === NO_ELIGIBLE_ERROR) break;
+  }
+  return { assigned: results.filter((r) => r.ok).length, considered: candidates.length, results };
 }
 
 /** O que muda ao transferir: tarefas pendentes, visitas futuras e conversas do lead. */

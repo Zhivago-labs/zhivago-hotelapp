@@ -177,13 +177,38 @@ try {
   assert.equal((await prisma.lead.findUniqueOrThrow({ where: { id: q1.id } })).queueReason, 'NO_ELIGIBLE');
   const queue = (await call(manager, 'GET', '/leads/queue')).json();
   assert.ok(queue.items.some((i: any) => i.id === q1.id), 'aparece na fila');
-  assert.equal((await call(brokerA, 'GET', '/leads/queue')).statusCode, 403);
+  // Corretor também vê a fila inteira, mas pausado não pode pegar.
+  const brokerQueue = await call(brokerA, 'GET', '/leads/queue');
+  assert.equal(brokerQueue.statusCode, 200);
+  assert.ok(brokerQueue.json().items.some((i: any) => i.id === q1.id), 'corretor vê a fila');
+  assert.equal(brokerQueue.json().viewer.canClaim, false, 'pausado não pega');
+  assert.equal(brokerQueue.json().viewer.canManage, false);
+  assert.ok(queue.summary.total >= 1 && queue.viewer.canManage === true);
+  assert.equal((await call(brokerA, 'POST', `/leads/${q1.id}/claim`)).json().code, 'MEMBER_NOT_RECEIVING_LEADS');
+  assert.equal((await call(assistant, 'GET', '/leads/queue')).statusCode, 200, 'assistente lê');
+  assert.equal((await call(brokerA, 'POST', '/leads/auto-distribute', {})).statusCode, 403, 'corretor não distribui');
   assert.ok((await call(owner, 'GET', contactsUrl('view=opportunities&unassigned=true'))).json().items.some((i: any) => i.id === q1.id));
   const assignees = (await call(manager, 'GET', '/leads/assignees')).json();
   assert.ok(assignees.every((a: any) => a.eligible === false), 'seletor e API usam a mesma elegibilidade');
   assert.equal((await call(manager, 'PATCH', `/leads/${q1.id}/assign`, { brokerMemberId: mA.id })).json().code, 'MEMBER_NOT_RECEIVING_LEADS');
   await prisma.organizationMember.updateMany({ where: { id: { in: [mA.id, mB.id, mManager.id] } }, data: { receiveLeads: true } });
+  // Dois corretores clicam "Pegar" ao mesmo tempo: só um leva, o outro recebe 409.
+  const qRace = await ensureLead({ userId: c6.id, listingId: LR.id, organizationId: org.id });
+  if (await open(qRace.id)) await prisma.$executeRaw`UPDATE "LeadAssignment" SET "unassignedAt" = now() WHERE "leadId" = ${qRace.id} AND "unassignedAt" IS NULL`;
+  const race = await Promise.all([call(brokerA, 'POST', `/leads/${qRace.id}/claim`), call(brokerB, 'POST', `/leads/${qRace.id}/claim`)]);
+  assert.deepEqual(race.map((r) => r.statusCode).sort(), [201, 409], 'corrida no pegar');
+  assert.equal(race.find((r) => r.statusCode === 409)!.json().code, 'ALREADY_ASSIGNED');
+  assert.equal(await prisma.leadAssignment.count({ where: { leadId: qRace.id, unassignedAt: null } }), 1);
   assert.equal((await call(manager, 'POST', `/leads/${q1.id}/claim`)).statusCode, 201, 'gestor elegível assume da fila');
+  assert.equal((await call(brokerB, 'POST', `/leads/${q1.id}/claim`)).statusCode, 409, 'já tem responsável');
+
+  // Distribuição automática: tira da fila pelo rodízio, mesmo em modo manual.
+  const qAuto = await ensureLead({ userId: c7.id, listingId: LR.id, organizationId: org.id });
+  if (await open(qAuto.id)) await prisma.$executeRaw`UPDATE "LeadAssignment" SET "unassignedAt" = now() WHERE "leadId" = ${qAuto.id} AND "unassignedAt" IS NULL`;
+  const auto = (await call(manager, 'POST', '/leads/auto-distribute', { leadIds: [qAuto.id] })).json();
+  assert.equal(auto.assigned, 1, 'distribuiu');
+  assert.ok(await open(qAuto.id), 'agora tem responsável');
+  assert.equal((await prisma.lead.findUniqueOrThrow({ where: { id: qAuto.id } })).queuedAt, null);
 
   // Trocas concorrentes: resultado explícito e uma única atribuição aberta.
   const concurrent = await Promise.all([

@@ -98,7 +98,7 @@ export async function getConversations(request: FastifyRequest, reply: FastifyRe
     const conversations = await prisma.conversation.findMany({
       where: whereClause,
       include: {
-        lead: { select: { userId: true } },
+        lead: { select: { id: true, userId: true, status: true } },
         property: {
           select: {
             id: true,
@@ -131,6 +131,8 @@ export async function getConversations(request: FastifyRequest, reply: FastifyRe
 
     const withCoverImage = conversations.map(({ lead, ...conversation }) => ({
       ...conversation,
+      // Só a equipe com acesso ao lead (conversa corporativa) recebe o vínculo com o CRM.
+      lead: corporateIds.has(conversation.id) && lead ? { id: lead.id, status: lead.status, userId: lead.userId } : null,
       inboxScope: corporateIds.has(conversation.id) ? 'organization'
         : conversation.participants.some(p => p.id === userId) && (!conversation.property.organizationId || lead?.userId === userId)
           ? 'personal' : 'other',

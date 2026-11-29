@@ -18,6 +18,7 @@ import {
   getTransferPreview,
   claimLeadHandler,
   bulkAssignHandler,
+  autoDistributeHandler,
   registerLeadHandler,
   recordChannelIntentHandler,
 } from '../controllers/leads.controller.js';
@@ -31,7 +32,7 @@ export async function leadsRoutes(app: FastifyInstance): Promise<void> {
   app.get('/leads', { preHandler: [authenticate, requireOrgRole('OWNER', 'ADMIN', 'MANAGER', 'ASSISTANT')] }, getOrganizationLeads);
   app.get('/leads/mine', { preHandler: [authenticate] }, getMyLeads);
 
-  // Fila "Sem responsável" (gestão; assistente lê) e responsáveis elegíveis (definição única).
+  // Fila "Sem responsável" (gestão e corretores veem; assistente lê) e responsáveis elegíveis.
   app.get('/leads/queue', { preHandler: [authenticate] }, getUnassignedQueue);
   app.get('/leads/assignees', { preHandler: [authenticate] }, getLeadAssignees);
 
@@ -39,11 +40,13 @@ export async function leadsRoutes(app: FastifyInstance): Promise<void> {
   app.post('/leads', { preHandler: [authenticate] }, registerLeadHandler);
   app.post('/leads/intent', { preHandler: [authenticate], config: { rateLimit: { max: 30, timeWindow: '15 minutes' } } }, recordChannelIntentHandler);
   app.post('/leads/bulk-assign', manage, bulkAssignHandler);
+  app.post('/leads/auto-distribute', manage, autoDistributeHandler);
 
   // Atribuição / transferência (motivo obrigatório ao trocar) / assumir da fila.
   app.patch('/leads/:id/assign', manage, assignLeadHandler);
   app.get('/leads/:id/transfer-preview', manage, getTransferPreview);
-  app.post('/leads/:id/claim', manage, claimLeadHandler);
+  // Pegar da fila: qualquer membro elegível para receber leads (corretor incluído).
+  app.post('/leads/:id/claim', { preHandler: [authenticate] }, claimLeadHandler);
 
   // Etapa (LOST exige motivo; sair de WON/LOST só por /reopen).
   app.patch('/leads/:id/status', { preHandler: [authenticate] }, updateLeadStatusHandler);
