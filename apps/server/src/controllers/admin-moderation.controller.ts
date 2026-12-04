@@ -41,7 +41,11 @@ export async function getRevenueStats(
       },
     }),
     prisma.offer.findMany({
-      where: { status: 'ACCEPTED', createdAt: { gte: sixMonthsAgo } },
+      where: {
+        status: 'ACCEPTED',
+        createdAt: { gte: sixMonthsAgo },
+        negotiation: { operationType: 'SALE' },
+      },
       select: { createdAt: true, value: true },
     }),
   ]);
@@ -243,8 +247,8 @@ export async function broadcastNotification(
   reply: FastifyReply
 ): Promise<void> {
   const schema = z.object({
-    title: z.string().min(1),
-    message: z.string().min(1),
+    title: z.string().trim().min(1).max(80),
+    message: z.string().trim().min(1).max(500),
     targetStatus: z.enum(['ACTIVE', 'ALL']).default('ACTIVE'),
   });
 
@@ -264,22 +268,23 @@ export async function broadcastNotification(
     });
   }
 
-  await Promise.all(
-    users.map((u) =>
-      sendNotification({ userId: u.id, title, message, type: 'SYSTEM' }).catch((e) =>
-        console.error(`Falha ao notificar usuário ${u.id} no broadcast:`, e)
-      )
-    )
+  const results = await Promise.allSettled(
+    users.map((user) => sendNotification({ userId: user.id, title, message, type: 'SYSTEM' }))
   );
+  const failedCount = results.reduce((count, result, index) => {
+    if (result.status === 'fulfilled') return count;
+    console.error(`Falha ao notificar usuário ${users[index]?.id} no broadcast:`, result.reason);
+    return count + 1;
+  }, 0);
 
   await logAdminAction({
     adminId: adminId(request),
     action: 'MASS_NOTIFICATION',
     targetType: 'BROADCAST',
-    metadata: { recipientCount: users.length, targetStatus },
+    metadata: { recipientCount: users.length, failedCount, targetStatus },
   });
 
-  return reply.send({ success: true, recipientCount: users.length });
+  return reply.send({ success: true, recipientCount: users.length, failedCount });
 }
 
 // ─── LOG DE AUDITORIA ─────────────────────────────────────────────────────────

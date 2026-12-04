@@ -213,8 +213,8 @@ export async function getListingById(
       if (!isOwner && !isAdmin) {
         return reply.status(404).send({ error: 'Imóvel não encontrado.' });
       }
-    } else if (!isOwner) {
-      // Métrica simples de visualizações — não conta o dono olhando o próprio anúncio.
+    } else if (!isOwner && !isAdmin) {
+      // Visitas do anunciante e da moderação ficam fora da audiência.
       // Fire-and-forget: não atrasa a resposta nem falha a request se der erro.
       prisma.listing.update({ where: { id }, data: { viewCount: { increment: 1 } } }).catch(() => {});
     }

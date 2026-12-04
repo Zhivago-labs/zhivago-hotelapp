@@ -1,5 +1,6 @@
 import type { FastifyRequest, FastifyReply } from 'fastify';
 import { z } from 'zod';
+import type { Prisma } from '@prisma/client';
 import { prisma } from '../lib/prisma.js';
 import { publicationIssues } from '../lib/listing-publication.js';
 import { sendNotification } from '../services/notification.service.js';
@@ -312,20 +313,27 @@ export async function getAllOrganizations(
   request: FastifyRequest,
   reply: FastifyReply
 ): Promise<void> {
-  const query = request.query as { verified?: string; page?: string };
+  const query = request.query as { verified?: string; page?: string; search?: string };
   const page = Math.max(1, Number(query.page ?? '1'));
   const take = 20;
   const skip = (page - 1) * take;
 
-  const where: Record<string, boolean> = {};
+  const where: Prisma.OrganizationWhereInput = {};
   if (query.verified === 'true' || query.verified === 'false') {
-    where['verified'] = query.verified === 'true';
+    where.verified = query.verified === 'true';
+  }
+  const search = typeof query.search === 'string' ? query.search.trim().slice(0, 120) : '';
+  if (search) {
+    where.OR = [
+      { name: { contains: search, mode: 'insensitive' } },
+      { document: { contains: search } },
+    ];
   }
 
   const [organizations, total] = await Promise.all([
     prisma.organization.findMany({
       where,
-      orderBy: { createdAt: 'desc' },
+      orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
       include: {
         members: {
           where: { role: 'OWNER' },
@@ -378,19 +386,31 @@ export async function adminGetListings(
   request: FastifyRequest,
   reply: FastifyReply
 ): Promise<void> {
-  const query = request.query as { status?: string; page?: string };
+  const query = request.query as { status?: string; page?: string; search?: string; sort?: string };
   const page = Math.max(1, Number(query.page ?? '1'));
   const take = 20;
   const skip = (page - 1) * take;
 
-  const where = query.status ? { status: query.status } : {};
+  const where: Prisma.ListingWhereInput = query.status ? { status: query.status } : {};
+  const search = typeof query.search === 'string' ? query.search.trim().slice(0, 120) : '';
+  if (search) {
+    where.OR = [
+      { id: search },
+      { name: { contains: search, mode: 'insensitive' } },
+      { location: { contains: search, mode: 'insensitive' } },
+      { owner: { name: { contains: search, mode: 'insensitive' } } },
+      { organization: { name: { contains: search, mode: 'insensitive' } } },
+    ];
+  }
+  const direction = query.sort === 'oldest' ? 'asc' : 'desc';
 
   const [listings, total] = await Promise.all([
     prisma.listing.findMany({
       where,
-      orderBy: { createdAt: 'desc' },
+      orderBy: [{ createdAt: direction }, { id: direction }],
       include: {
         owner: { select: { id: true, name: true, email: true } },
+        organization: { select: { id: true, name: true } },
         images: { orderBy: { order: 'asc' } },
       },
       take,
