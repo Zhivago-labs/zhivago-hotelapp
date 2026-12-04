@@ -73,6 +73,8 @@ model User {
   organizationJoinRequests OrganizationJoinRequest[]
   leads                  Lead[]
   adminActionLogs        AdminActionLog[]
+  conversationReports    ConversationReport[] @relation("ReportAuthor")
+  resolvedConversationReports ConversationReport[] @relation("ReportResolver")
   chatBlocksMade         ChatBlock[] @relation("ChatBlocker")
   chatBlocksReceived     ChatBlock[] @relation("ChatBlockedUser")
 
@@ -300,7 +302,10 @@ model Conversation {
   messages     Message[]
   negotiations Negotiation[]
 
+  // true enquanto houver denúncia ABERTA (ConversationReport.status = OPEN). O histórico de
+  // denúncias, inclusive as já resolvidas, fica em `reports`.
   isReported   Boolean   @default(false)
+  reports      ConversationReport[]
   isClosed     Boolean   @default(false)
   // Quem encerrou: "ADMIN" (moderação — só a administração reabre) ou "LISTING" (a imobiliária
   // encerrou o atendimento — o cliente pode pedir pra reabrir pelo próprio chat).
@@ -684,6 +689,32 @@ model LeadTask {
 }
 
 // ─── LOG DE AÇÕES DO ADMIN (auditoria) ───────────────────────────────────────
+
+// Denúncia de conversa feita por um participante (ou pela equipe da imobiliária que atende).
+// Dá à administração acesso de leitura à conversa; quem foi denunciado não é avisado.
+model ConversationReport {
+  id             String       @id @default(uuid())
+
+  conversationId String
+  conversation   Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+
+  reporterId     String
+  reporter       User         @relation("ReportAuthor", fields: [reporterId], references: [id], onDelete: Cascade)
+
+  reason         String       @default("OTHER") // HARASSMENT | SPAM | FRAUD | OFFENSIVE | OTHER
+  details        String?
+  status         String       @default("OPEN")  // OPEN | RESOLVED | DISMISSED
+
+  resolvedById   String?
+  resolvedBy     User?        @relation("ReportResolver", fields: [resolvedById], references: [id], onDelete: SetNull)
+  resolvedAt     DateTime?
+  resolutionNote String?
+
+  createdAt      DateTime     @default(now())
+
+  @@index([conversationId, status])
+  @@index([status, createdAt])
+}
 
 model AdminActionLog {
   id     String @id @default(uuid())

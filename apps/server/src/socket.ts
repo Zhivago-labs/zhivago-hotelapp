@@ -393,6 +393,9 @@ export function setupSocket(io: SocketIOServer) {
   
     const roomName = `room_${user.id}`;
     socket.join(roomName);
+    // Moderação: admins recebem em tempo real as conversas denunciadas (ver lib/chat-reports.ts,
+    // ADMIN_ROOM — repetido aqui como texto para não criar import circular com este módulo).
+    if (user.role === 'ADMIN') socket.join('room_admins');
     console.log(`User ${user.id} connected and joined ${roomName}`);
 
     // Ouvir envio de mensagens enviado pelo app (React Native)
@@ -500,6 +503,10 @@ export function setupSocket(io: SocketIOServer) {
         const recipients = conversation.participants.filter(p => p.id !== user.id);
         for (const recipient of recipients) {
           io.to(`room_${recipient.id}`).emit('receiveMessage', message);
+        }
+        // Conversa com denúncia (aberta ou já analisada): a moderação acompanha ao vivo.
+        if (conversation.isReported || (await prisma.conversationReport.count({ where: { conversationId } })) > 0) {
+          io.to('room_admins').emit('receiveMessage', message);
         }
         for (const recipient of recipients) {
           // Dispara notificação (push vai só se o destinatário tiver algum device registrado)

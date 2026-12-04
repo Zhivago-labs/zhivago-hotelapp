@@ -82,6 +82,7 @@ export async function getStats(
     prisma.listing.count({ where: { category: 'aluguel' } }),
     prisma.listing.count({ where: { category: 'venda' } }),
   ]);
+  const openReports = await prisma.conversationReport.count({ where: { status: 'OPEN' } });
 
   const bookingsByMonth = recentBookings.reduce((acc: Record<string, number>, booking) => {
     const month = booking.createdAt.toISOString().slice(0, 7);
@@ -101,7 +102,8 @@ export async function getStats(
       types: { casa: casas, apartamento: apartamentos },
       categories: { aluguel, venda },
     },
-    bookingsByMonth
+    bookingsByMonth,
+    openReports,
   });
 }
 

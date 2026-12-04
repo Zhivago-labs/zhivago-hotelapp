@@ -25,6 +25,7 @@ import {
   getAdminActionLogs,
   getRevenueStats,
 } from '../controllers/admin-moderation.controller.js';
+import { getConversationReports, resolveConversationReport } from '../controllers/admin-chat.controller.js';
 
 const preHandler = [authenticate, requireAdmin];
 
@@ -85,6 +86,12 @@ export async function adminRoutes(app: FastifyInstance): Promise<void> {
 
   // GET /admin/logs — log de auditoria das ações do admin
   app.get('/admin/logs', { preHandler }, getAdminActionLogs);
+
+  // GET /admin/conversations/:id/reports — denúncias e participantes de uma conversa
+  app.get('/admin/conversations/:id/reports', { preHandler }, getConversationReports);
+
+  // PATCH /admin/reports/:id — resolver ou descartar uma denúncia de conversa
+  app.patch('/admin/reports/:id', { preHandler }, resolveConversationReport);
 
   // GET /admin/revenue — volume transacionado (GMV) pela plataforma
   app.get('/admin/revenue', { preHandler }, getRevenueStats);

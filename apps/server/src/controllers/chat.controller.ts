@@ -6,6 +6,7 @@ import { ensureLead, getCurrentAssignment, canManageListingConversation } from '
 import { CHAT_COMMANDS, findActionablePending, findPendingRound, getIO } from '../socket.js';
 import { sendNotification } from '../services/notification.service.js';
 import { CHAT_BLOCKED_MESSAGE, canRemoveChatBlock, chatBlocksBetween, isChatBlocked } from '../lib/chat-blocks.js';
+import { ADMIN_ROOM, REPORT_REASONS, REPORT_REASON_LABELS, emitToAdmins, moderatedConversationWhere, notifyAdmins, syncReportedFlag } from '../lib/chat-reports.js';
 
 const LEAD_STATUSES_WITHOUT_NEGOTIATE_COMMAND = new Set(['NEGOTIATION', 'WON', 'LOST']);
 const COMMAND_BY_TRIGGER = Object.fromEntries(CHAT_COMMANDS.map((c) => [c.trigger, c]));
@@ -78,11 +79,11 @@ export async function getConversations(request: FastifyRequest, reply: FastifyRe
      * - Se for um USER normal, ele estritamente só pode listar conversas em que ele é 
      *   um dos participantes (segurança de privacidade do chat).
      */
-    const whereClause: any = userRole === 'ADMIN' 
+    const whereClause: any = userRole === 'ADMIN'
       ? {
           OR: [
             { participants: { some: { id: userId } } },
-            { isReported: true }
+            ...moderatedConversationWhere.OR,
           ]
         }
       : {
@@ -129,8 +130,29 @@ export async function getConversations(request: FastifyRequest, reply: FastifyRe
       orderBy: { updatedAt: 'desc' }
     });
 
+    // Moderação: quantas denúncias (abertas e no total) cada conversa tem — só para admin.
+    const reportCounts = new Map<string, { open: number; total: number }>();
+    if (userRole === 'ADMIN' && conversations.length) {
+      const grouped = await prisma.conversationReport.groupBy({
+        by: ['conversationId', 'status'],
+        where: { conversationId: { in: conversations.map((c) => c.id) } },
+        _count: { _all: true },
+      });
+      for (const g of grouped) {
+        const entry = reportCounts.get(g.conversationId) ?? { open: 0, total: 0 };
+        entry.total += g._count._all;
+        if (g.status === 'OPEN') entry.open += g._count._all;
+        reportCounts.set(g.conversationId, entry);
+      }
+    }
+
     const withCoverImage = conversations.map(({ lead, ...conversation }) => ({
       ...conversation,
+      ...(userRole === 'ADMIN'
+        ? { reports: reportCounts.get(conversation.id) ?? { open: conversation.isReported ? 1 : 0, total: conversation.isReported ? 1 : 0 } }
+        : {}),
+      // Só admin (e quem denunciou, no detalhe) sabe da denúncia — a flag não vai para os demais.
+      isReported: userRole === 'ADMIN' ? conversation.isReported : false,
       // Só a equipe com acesso ao lead (conversa corporativa) recebe o vínculo com o CRM.
       lead: corporateIds.has(conversation.id) && lead ? { id: lead.id, status: lead.status, userId: lead.userId } : null,
       inboxScope: corporateIds.has(conversation.id) ? 'organization'
@@ -258,11 +280,20 @@ export async function getConversation(request: FastifyRequest, reply: FastifyRep
     }
     const isBlocked = blocks.length > 0;
     const canClose = !conversation.isClosed && (isAdmin || (!!conversation.property.organizationId && canManage));
+    const myOpenReport = await prisma.conversationReport.findFirst({
+      where: { conversationId, reporterId: userId, status: 'OPEN' },
+      select: { id: true },
+    });
+    const reportedByMe = !!myOpenReport;
+    const canReport = !isAdmin && (isParticipant || canManage) && !reportedByMe;
     const canReopen = conversation.isClosed && !isBlocked &&
       (isAdmin || (conversation.closedBy !== 'ADMIN' && (isParticipant || canManage)));
 
     return reply.send({
       ...conversation,
+      isReported: isAdmin ? conversation.isReported : reportedByMe,
+      reportedByMe,
+      canReport,
       canManage,
       canClose,
       canReopen,
@@ -451,30 +482,66 @@ export async function markAsRead(request: FastifyRequest, reply: FastifyReply) {
   }
 }
 
+const reportSchema = z.object({
+  reason: z.enum(REPORT_REASONS).default('OTHER'),
+  details: z.string().trim().max(1000).optional(),
+});
+
+/**
+ * Denunciar conversa: qualquer participante ou quem atende o imóvel pela imobiliária. Cria uma
+ * denúncia (com motivo), libera a conversa para a moderação e avisa os admins. A outra parte não
+ * fica sabendo. O corpo é opcional (o app mobile antigo manda sem corpo → motivo "OTHER").
+ */
 export async function reportConversation(request: FastifyRequest, reply: FastifyReply) {
   const userId = (request.user as { id: string }).id;
+  const userRole = (request.user as { role?: string }).role;
   const { id: conversationId } = request.params as { id: string };
+
+  const parsed = reportSchema.safeParse(request.body ?? {});
+  if (!parsed.success) return reply.status(400).send({ message: 'Motivo da denúncia inválido.' });
 
   try {
     const conversation = await prisma.conversation.findUnique({
       where: { id: conversationId },
-      include: { participants: true, property: true }
+      include: {
+        participants: { select: { id: true } },
+        property: { select: { id: true, name: true, ownerId: true, organizationId: true } },
+      },
     });
+    if (!conversation) return reply.status(404).send({ message: 'Conversa não encontrada.' });
+    if (userRole === 'ADMIN') return reply.status(400).send({ message: 'A administração já modera esta conversa.' });
 
-    if (!conversation) {
-      return reply.status(404).send({ message: 'Conversation not found' });
+    const participantIds = conversation.participants.map((p) => p.id);
+    const allowed = participantIds.includes(userId)
+      || (await canManageListingConversation(userId, conversation.property, participantIds));
+    if (!allowed) return reply.status(403).send({ message: 'Você não participa desta conversa.' });
+
+    const existing = await prisma.conversationReport.findFirst({
+      where: { conversationId, reporterId: userId, status: 'OPEN' },
+      select: { id: true },
+    });
+    if (existing) {
+      return reply.status(409).send({ message: 'Você já denunciou esta conversa. A administração está analisando.' });
     }
 
-    if (conversation.property.ownerId !== userId) {
-      return reply.status(403).send({ message: 'Only the property owner can report this conversation' });
-    }
-
-    const updated = await prisma.conversation.update({
-      where: { id: conversationId },
-      data: { isReported: true }
+    const report = await prisma.conversationReport.create({
+      data: {
+        conversationId,
+        reporterId: userId,
+        reason: parsed.data.reason,
+        details: parsed.data.details || null,
+      },
+      select: { id: true, reason: true, status: true, createdAt: true },
     });
+    await syncReportedFlag(conversationId);
 
-    return reply.send(updated);
+    await notifyAdmins(
+      'Nova denúncia de conversa',
+      `${REPORT_REASON_LABELS[parsed.data.reason]} — conversa sobre "${conversation.property.name}".`
+    );
+    emitToAdmins('conversationReported', { conversationId, reportId: report.id });
+
+    return reply.send({ isReported: true, reportedByMe: true, report });
   } catch (error) {
     console.error(error);
     return reply.status(500).send({ message: 'Internal server error' });
@@ -523,6 +590,10 @@ async function postConversationEvent(
     // socket não inicializado
   }
   emitConversationUpdated(roomIds, conversation.id);
+  if (await prisma.conversationReport.count({ where: { conversationId: conversation.id } })) {
+    emitToAdmins('receiveMessage', message);
+    emitToAdmins('conversationUpdated', { conversationId: conversation.id });
+  }
   return message;
 }
 
