@@ -9,6 +9,43 @@ function adminId(request: FastifyRequest): string {
   return (request.user as { id: string }).id;
 }
 
+/** Quantos admins ATIVOS sobram se `excludeId` deixar de ser admin ativo. */
+async function remainingActiveAdmins(excludeId: string): Promise<number> {
+  return prisma.user.count({ where: { role: 'ADMIN', status: 'ACTIVE', id: { not: excludeId } } });
+}
+
+/**
+ * Quem deve saber da decisão de moderação: o dono individual (se houver) e, para imóvel de
+ * organização, os OWNER/ADMIN ativos dela — imóvel de imobiliária pode não ter `ownerId`.
+ */
+async function moderationRecipients(listing: { ownerId: string | null; organizationId: string | null }): Promise<string[]> {
+  const ids = new Set<string>();
+  if (listing.ownerId) ids.add(listing.ownerId);
+  if (listing.organizationId) {
+    const managers = await prisma.organizationMember.findMany({
+      where: { organizationId: listing.organizationId, role: { in: ['OWNER', 'ADMIN'] }, status: 'ACTIVE' },
+      select: { userId: true },
+    });
+    for (const m of managers) ids.add(m.userId);
+  }
+  return [...ids];
+}
+
+async function notifyModeration(
+  listing: { ownerId: string | null; organizationId: string | null },
+  title: string,
+  message: string
+): Promise<void> {
+  const recipients = await moderationRecipients(listing);
+  await Promise.all(
+    recipients.map((userId) =>
+      sendNotification({ userId, title, message, type: 'SYSTEM' }).catch((e) =>
+        console.error(`Falha ao notificar ${userId} sobre moderação:`, e)
+      )
+    )
+  );
+}
+
 // ─── ESTATÍSTICAS DO SISTEMA ──────────────────────────────────────────────────
 
 export async function getStats(
@@ -151,6 +188,15 @@ export async function updateUserStatus(
   const user = await prisma.user.findUnique({ where: { id } });
   if (!user) return reply.status(404).send({ error: 'Usuário não encontrado.' });
 
+  if (parsed.data.status !== 'ACTIVE') {
+    if (id === adminId(request)) {
+      return reply.status(400).send({ error: 'Você não pode suspender ou banir a própria conta.' });
+    }
+    if (user.role === 'ADMIN') {
+      return reply.status(400).send({ error: 'Remova o acesso de administrador antes de suspender ou banir esta conta.' });
+    }
+  }
+
   // Incrementa tokenVersion ao suspender/banir para invalidar todas as sessões ativas do usuário
   const updated = await prisma.user.update({
     where: { id },
@@ -186,6 +232,23 @@ export async function updateUserRole(
   const parsed = schema.safeParse(request.body);
   if (!parsed.success) return reply.status(400).send({ error: parsed.error.errors });
 
+  const user = await prisma.user.findUnique({ where: { id } });
+  if (!user) return reply.status(404).send({ error: 'Usuário não encontrado.' });
+  if (user.role === parsed.data.role) {
+    return reply.send({ id: user.id, name: user.name, email: user.email, role: user.role });
+  }
+
+  if (parsed.data.role !== 'ADMIN') {
+    if (id === adminId(request)) {
+      return reply.status(400).send({ error: 'Você não pode remover o próprio acesso de administrador.' });
+    }
+    if ((await remainingActiveAdmins(id)) === 0) {
+      return reply.status(400).send({ error: 'A plataforma precisa de pelo menos um administrador ativo.' });
+    }
+  } else if (user.status !== 'ACTIVE') {
+    return reply.status(400).send({ error: 'Reative a conta antes de torná-la administradora.' });
+  }
+
   // Incrementa tokenVersion para forçar re-login com novo role no JWT
   const updated = await prisma.user.update({
     where: { id },
@@ -198,7 +261,7 @@ export async function updateUserRole(
     action: 'USER_ROLE_CHANGE',
     targetType: 'USER',
     targetId: id,
-    metadata: { to: parsed.data.role },
+    metadata: { from: user.role, to: parsed.data.role },
   });
 
   return reply.send(updated);
@@ -358,14 +421,11 @@ export async function approveListing(
     data: { status: 'APPROVED', rejectReason: null },
   });
 
-  if (updated.ownerId) {
-    await sendNotification({
-      userId: updated.ownerId,
-      title: 'Anúncio Aprovado! 🎉',
-      message: `Seu imóvel "${updated.name}" foi aprovado e já está público no aplicativo.`,
-      type: 'SYSTEM',
-    });
-  }
+  await notifyModeration(
+    updated,
+    'Anúncio Aprovado! 🎉',
+    `O imóvel "${updated.name}" foi aprovado e já está público no aplicativo.`
+  );
 
   await logAdminAction({
     adminId: adminId(request),
@@ -393,14 +453,11 @@ export async function pendingListing(
     data: { status: 'PENDING', rejectReason: null },
   });
 
-  if (updated.ownerId) {
-    await sendNotification({
-      userId: updated.ownerId,
-      title: 'Anúncio em Análise ⏳',
-      message: `Seu imóvel "${updated.name}" foi colocado em análise pela moderação e ficará temporariamente oculto nas buscas.`,
-      type: 'SYSTEM',
-    });
-  }
+  await notifyModeration(
+    updated,
+    'Anúncio em Análise ⏳',
+    `O imóvel "${updated.name}" foi colocado em análise pela moderação e ficará temporariamente oculto nas buscas.`
+  );
 
   await logAdminAction({
     adminId: adminId(request),
@@ -432,14 +489,11 @@ export async function rejectListing(
     data: { status: 'REJECTED', rejectReason: parsed.data.reason },
   });
 
-  if (updated.ownerId) {
-    await sendNotification({
-      userId: updated.ownerId,
-      title: 'Anúncio Rejeitado ❌',
-      message: `Seu imóvel "${updated.name}" foi rejeitado pela moderação. Motivo: ${parsed.data.reason}`,
-      type: 'SYSTEM',
-    });
-  }
+  await notifyModeration(
+    updated,
+    'Anúncio Rejeitado ❌',
+    `O imóvel "${updated.name}" foi rejeitado pela moderação. Motivo: ${parsed.data.reason}`
+  );
 
   await logAdminAction({
     adminId: adminId(request),
@@ -453,6 +507,9 @@ export async function rejectListing(
 }
 
 // ─── REMOVER IMÓVEL (admin) ───────────────────────────────────────────────────
+// Imóvel com histórico (leads do CRM, reservas, propostas, conversas) não é apagado: a exclusão
+// física falharia por FK nos leads e, onde há cascade, apagaria reservas/conversas de terceiros.
+// Nesses casos ele vira REMOVED (sai do catálogo e das buscas, histórico preservado).
 
 export async function adminDeleteListing(
   request: FastifyRequest,
@@ -460,8 +517,40 @@ export async function adminDeleteListing(
 ): Promise<void> {
   const { id } = request.params as { id: string };
 
-  const listing = await prisma.listing.findUnique({ where: { id } });
+  const listing = await prisma.listing.findUnique({
+    where: { id },
+    select: {
+      id: true,
+      name: true,
+      status: true,
+      ownerId: true,
+      organizationId: true,
+      _count: { select: { leads: true, bookings: true, offers: true, conversations: true } },
+    },
+  });
   if (!listing) return reply.status(404).send({ error: 'Imóvel não encontrado.' });
+
+  const c = listing._count;
+  const hasHistory = c.leads + c.bookings + c.offers + c.conversations > 0;
+
+  if (hasHistory) {
+    if (listing.status !== 'REMOVED') {
+      await prisma.listing.update({ where: { id }, data: { status: 'REMOVED' } });
+      await notifyModeration(
+        listing,
+        'Anúncio Removido',
+        `O imóvel "${listing.name}" foi removido do catálogo pela moderação.`
+      );
+    }
+    await logAdminAction({
+      adminId: adminId(request),
+      action: 'LISTING_REMOVE',
+      targetType: 'LISTING',
+      targetId: id,
+      metadata: { from: listing.status, history: c },
+    });
+    return reply.send({ removed: true, deleted: false });
+  }
 
   await prisma.listing.delete({ where: { id } });
 
@@ -472,5 +561,5 @@ export async function adminDeleteListing(
     targetId: id,
   });
 
-  return reply.status(204).send();
+  return reply.send({ removed: true, deleted: true });
 }
