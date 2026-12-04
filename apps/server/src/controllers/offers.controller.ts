@@ -70,8 +70,9 @@ export const withdrawOffer = roundActionHandler('WITHDRAW');
  * física, corretor do Lead na organização) e delega pra `proposeRound`.
  */
 export async function createOffer(request: FastifyRequest, reply: FastifyReply) {
-  const { id: userId } = request.user as { id: string };
+  const { id: userId, role } = request.user as { id: string; role?: string };
   const { id: listingId } = request.params as { id: string };
+  if (role === 'ADMIN') return reply.status(403).send({ error: 'Administradores não podem alugar nem comprar imóveis.' });
 
   const parsed = roundSchema.safeParse(request.body);
   if (!parsed.success) return reply.status(400).send({ error: 'Informe um valor válido.' });

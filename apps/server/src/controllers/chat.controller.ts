@@ -30,7 +30,8 @@ async function computeAvailableCommands(
   canManage: boolean,
   isParticipant: boolean,
   conversation: { id: string; leadId: string | null; isClosed: boolean },
-  property: { acceptsNegotiation: boolean; status: string; operationType: string }
+  property: { acceptsNegotiation: boolean; status: string; operationType: string },
+  isAdmin = false
 ): Promise<(typeof CHAT_COMMANDS)[number][]> {
   if (!isParticipant || conversation.isClosed) return [];
 
@@ -41,7 +42,13 @@ async function computeAvailableCommands(
   }
 
   const isSale = property.operationType === 'SALE';
-  if (property.status === 'APPROVED' && (property.acceptsNegotiation || isSale)) {
+  // Admin da plataforma no lado do cliente não negocia (não aluga nem compra) — sem /proposta,
+  // /comprar ou /contraproposta; só /retirar alguma proposta antiga, se houver.
+  const adminAsCustomer = isAdmin && !canManage;
+  if (adminAsCustomer) {
+    const pending = await findPendingRound(conversation.id, viewerId);
+    if (pending && pending.from !== 'theirs') commands.push(COMMAND_BY_TRIGGER['/retirar']!);
+  } else if (property.status === 'APPROVED' && (property.acceptsNegotiation || isSale)) {
     const pending = await findPendingRound(conversation.id, viewerId);
     if (!pending) {
       if (isSale) commands.push(COMMAND_BY_TRIGGER[canManage ? '/venda' : '/comprar']!);
@@ -266,7 +273,8 @@ export async function getConversation(request: FastifyRequest, reply: FastifyRep
       canManage,
       conversation.participants.some((p) => p.id === userId),
       conversation,
-      conversation.property
+      conversation.property,
+      isAdmin
     );
 
     // Encerrar é exclusivo de imóvel de imobiliária (ou da administração); reabrir segue as regras

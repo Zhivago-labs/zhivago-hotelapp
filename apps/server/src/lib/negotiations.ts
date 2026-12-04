@@ -170,6 +170,14 @@ async function resolveCustomerId(conversation: {
   return null;
 }
 
+export const ADMIN_CANNOT_BUY_MESSAGE = 'Administradores não podem alugar nem comprar imóveis.';
+
+/** Admin da plataforma modera — não aluga nem compra (lado cliente da negociação). */
+async function isPlatformAdmin(userId: string): Promise<boolean> {
+  const user = await prisma.user.findUnique({ where: { id: userId }, select: { role: true } });
+  return user?.role === 'ADMIN';
+}
+
 async function resolveSide(
   actorId: string,
   customerId: string,
@@ -243,6 +251,7 @@ export async function proposeRound({
   if (!customerId) return fail(400, 'Não foi possível identificar o cliente desta conversa.');
   const side = await resolveSide(actorId, customerId, listing);
   if (!side) return fail(403, 'Sem permissão para negociar nesta conversa.');
+  if (side === 'CUSTOMER' && (await isPlatformAdmin(actorId))) return fail(403, ADMIN_CANNOT_BUY_MESSAGE);
 
   // Anúncio que NÃO aceita negociação: o cliente não propõe outro valor, mas na venda ainda pode
   // fechar — comprar pelo valor anunciado ("/comprar") ou aceitar uma oferta do anunciante
@@ -427,6 +436,10 @@ export async function respondToRound({
 
   const side = await resolveSide(actorId, negotiation.customerId, listing);
   if (!side) return fail(403, 'Sem permissão.');
+  // Retirar a própria proposta continua permitido (só desfaz); aceitar/contrapropor como cliente não.
+  if (side === 'CUSTOMER' && action !== 'WITHDRAW' && (await isPlatformAdmin(actorId))) {
+    return fail(403, ADMIN_CANNOT_BUY_MESSAGE);
+  }
   const proposerSide: Side = offer.proposedById === negotiation.customerId ? 'CUSTOMER' : 'LISTING';
   if (action === 'WITHDRAW' ? side !== proposerSide : side === proposerSide) {
     return fail(403, action === 'WITHDRAW' ? 'Só quem propôs pode retirar a proposta.' : 'Aguarde a resposta da outra parte.');
