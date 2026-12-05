@@ -1,4 +1,5 @@
 import { prisma } from './prisma.js';
+import { getMembership } from './organizations.js';
 
 /** Mensagem única mostrada a quem tenta falar com alguém do par bloqueado (nunca diz quem bloqueou). */
 export const CHAT_BLOCKED_MESSAGE = 'Não é possível enviar mensagens nesta conversa.';
@@ -33,7 +34,7 @@ export async function canRemoveChatBlock(
 ): Promise<boolean> {
   if (block.blockerId === userId) return true;
   if (!block.blockerOrganizationId) return false;
-  const member = await prisma.organizationMember.findUnique({ where: { userId } });
+  const member = await getMembership(userId);
   return (
     !!member &&
     member.status === 'ACTIVE' &&

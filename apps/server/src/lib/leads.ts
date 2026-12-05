@@ -330,7 +330,7 @@ export async function resolveLeadAssignee(
   }
 
   if (listing.agentId) {
-    const agentMembership = await client.organizationMember.findUnique({ where: { userId: listing.agentId } });
+    const agentMembership = await getMembership(listing.agentId, client);
     if (ok(agentMembership)) return { memberId: agentMembership.id, userId: agentMembership.userId, source: 'LISTING_AGENT' };
   }
 

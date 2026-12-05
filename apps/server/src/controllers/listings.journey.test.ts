@@ -6,7 +6,7 @@ import type { FastifyReply, FastifyRequest } from 'fastify';
 const prisma = {
   listing: { findMany: async (_args: any): Promise<any> => [], findUnique: async (_args: any): Promise<any> => null, create: async (_args: any): Promise<any> => null, update: async (_args: any): Promise<any> => null },
   listingImage: { count: async (_args: any): Promise<number> => 0 },
-  organizationMember: { findUnique: async (_args: any): Promise<any> => null },
+  organizationMember: { findUnique: async (_args: any): Promise<any> => null, findFirst: async (_args: any): Promise<any> => null },
 };
 (globalThis as unknown as { prisma: unknown }).prisma = prisma;
 const { getListings, getListingById, getSimilarListings, updateListing, createListing } = await import('./listings.controller.js');
@@ -51,7 +51,7 @@ test('publishing an incomplete saved draft is rejected before any database write
 });
 
 test('creating a partial draft permits missing title, location, price and photos', async () => {
-  const membership = mock.method(prisma.organizationMember, 'findUnique', async () => null);
+  const membership = mock.method(prisma.organizationMember, 'findFirst', async () => null);
   let stored: any;
   const write = mock.method(prisma.listing, 'create', async (args: any) => { stored = args.data; return { id: 'draft', ...stored }; });
   const { result, reply } = response();

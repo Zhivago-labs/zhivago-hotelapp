@@ -78,7 +78,7 @@ function shape(lead: Lead, viewer: string) {
 }
 let viewer = 'gestor';
 const prisma = {
-  organizationMember: { findUnique: async ({ where }: any) => members.find((m) => m.userId === where.userId) ?? null },
+  organizationMember: { findFirst: async ({ where }: any) => members.find((m) => m.userId === where.userId && (!where.status || m.status === where.status)) ?? null },
   user: { findMany: async ({ where }: any) => users.filter((u) => where.id.in.includes(u.id)) },
   lead: {
     count: async ({ where }: any) => leads.filter((l) => matches(l, where)).length,

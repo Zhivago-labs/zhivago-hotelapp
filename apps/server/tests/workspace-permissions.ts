@@ -21,8 +21,12 @@ const seen: any[] = [], mutations: any[] = [];
 (prisma.user.update as any) = async (args: any) => { mutations.push({ kind: 'personal', ...args }); return {}; };
 (prisma.user.updateMany as any) = async (args: any) => { mutations.push({ kind: 'account-type', ...args }); return { count: 1 }; };
 (prisma.organization.update as any) = async (args: any) => { mutations.push({ kind: 'company', ...args }); return {}; };
-(prisma.organizationMember.findUnique as any) = async ({ where }: any) => where.userId === 'target' ? target : member();
-(prisma.organizationMember.findFirst as any) = async () => ({ id: 'member-owner', userId: 'owner', role: 'OWNER', status: 'ACTIVE', organizationId: 'org-a' });
+// Vínculo por pessoa (getMembership: ativo, senão o mais recente) e proprietário ativo da imobiliária.
+(prisma.organizationMember.findFirst as any) = async ({ where }: any) => {
+  if (where.role === 'OWNER') return { id: 'member-owner', userId: 'owner', role: 'OWNER', status: 'ACTIVE', organizationId: 'org-a' };
+  const row = where.userId === 'target' ? target : member();
+  return where.status && row.status !== where.status ? null : row;
+};
 (prisma.$transaction as any) = async (ops: any[]) => Promise.all(ops);
 (prisma.lead.findMany as any) = async (args: any) => {
   seen.push(args);

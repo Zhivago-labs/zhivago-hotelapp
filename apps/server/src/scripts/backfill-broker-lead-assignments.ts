@@ -4,6 +4,7 @@
 // não têm atribuição aberta).
 import { prisma } from '../lib/prisma.js';
 import { assignLead } from '../lib/leads.js';
+import { getMembership } from '../lib/organizations.js';
 
 async function main() {
   const unassignedLeads = await prisma.lead.findMany({
@@ -15,7 +16,7 @@ async function main() {
   for (const lead of unassignedLeads) {
     if (!lead.listing.agentId) continue;
 
-    const agentMembership = await prisma.organizationMember.findUnique({ where: { userId: lead.listing.agentId } });
+    const agentMembership = await getMembership(lead.listing.agentId);
     if (!agentMembership || agentMembership.organizationId !== lead.organizationId || agentMembership.role !== 'BROKER') {
       continue;
     }

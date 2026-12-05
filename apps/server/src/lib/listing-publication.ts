@@ -21,7 +21,8 @@ export function publicationIssues(data: Candidate, imageCount: number): string[]
   if (!(typeof data.price === 'number' && Number.isFinite(data.price) && data.price > 0)) issues.push('Informe um preço maior que zero.');
   if (!data.location?.trim()) issues.push('Informe a localização do imóvel.');
   if (!['casa', 'apartamento'].includes(data.type ?? '')) issues.push('Selecione um tipo de imóvel válido.');
-  if (!['venda', 'aluguel'].includes(data.category ?? '')) issues.push('Selecione uma modalidade válida.');
+  // Modalidade pela fonte (operationType); categoria/ciclo antigos são derivados dela.
+  if (!['SALE', 'MONTHLY_RENT', 'DAILY_RENT'].includes(data.operationType ?? '')) issues.push('Selecione uma modalidade válida.');
   for (const key of ['bedrooms', 'bathrooms', 'parking', 'suites'] as const) {
     if (data[key] !== undefined && (!Number.isInteger(data[key]) || data[key]! < 0)) issues.push('As quantidades de cômodos e vagas devem ser inteiros não negativos.');
   }

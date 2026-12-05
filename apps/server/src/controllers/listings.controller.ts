@@ -12,6 +12,10 @@ import { sendNotification } from '../services/notification.service.js';
 import { LEAD_DISTRIBUTION_ROLES } from '../lib/leads.js';
 import { logOrgAudit } from '../lib/organizations.js';
 import { archiveOrDeleteListing } from '../lib/listing-archive.js';
+import { legacyModalityFields, resolveModality } from '../lib/listing-modality.js';
+import { listingStates } from '../lib/listing-states.js';
+import { parseSearchParams, searchCatalog, catalogByIds, catalogRegions, catalogHome } from '../lib/catalog-search.js';
+import { getMembership } from '../lib/organizations.js';
 
 const MAX_LISTING_IMAGES = 10;
 
@@ -20,7 +24,7 @@ const MAX_LISTING_IMAGES = 10;
  * inativa (histórico preservado), mas publica e importa em nome próprio.
  */
 async function activeMembershipOf(userId: string) {
-  const membership = await prisma.organizationMember.findUnique({ where: { userId } });
+  const membership = await getMembership(userId);
   return membership?.status === 'ACTIVE' ? membership : null;
 }
 const MAX_FEATURES = 15;
@@ -49,18 +53,6 @@ export function normalizeFeatures(raw: string | null | undefined): string | null
 }
 const MAX_IMPORT_ROWS = 500;
 
-/**
- * Deriva `operationType` a partir do par legado `category`+`billingCycle` (seção 3 da spec) —
- * usado como fallback quando o formulário não manda `operationType` direto (compatibilidade com
- * qualquer cliente antigo). O wizard do Sprint 4 manda `operationType` explicitamente.
- * Sem isso, todo anúncio novo nasceria com o `operationType` default do schema ("DAILY_RENT"),
- * quebrando as validações de Offer/Booking que agora dependem dele (seções 99/100 da spec).
- */
-function deriveOperationType(category: string, billingCycle: string | null | undefined): string {
-  if (category === 'venda') return 'SALE';
-  if (category === 'aluguel' && billingCycle === 'mês') return 'MONTHLY_RENT';
-  return 'DAILY_RENT';
-}
 
 // Multipart manda tudo como string ("true"/"false") — `z.coerce.boolean()` seria um bug clássico
 // aqui (`Boolean("false") === true`). Usado só pelo schema de criação (multipart); a edição chega
@@ -145,6 +137,24 @@ export async function getListings(
   }
 }
 
+// ─── BUSCA DO CATÁLOGO (público) ──────────────────────────────────────────────
+// Filtros, projeção e paginação no banco (lib/catalog-search.ts). `GET /listings` continua igual
+// para o app nativo, que ainda baixa a lista inteira.
+
+export async function searchListings(request: FastifyRequest, reply: FastifyReply): Promise<void> {
+  const params = parseSearchParams(request.query);
+  if (params.ids) return reply.send({ listings: await catalogByIds(params.ids) });
+  return reply.send(await searchCatalog(params));
+}
+
+export async function getCatalogRegions(_request: FastifyRequest, reply: FastifyReply): Promise<void> {
+  return reply.send(await catalogRegions());
+}
+
+export async function getCatalogHome(_request: FastifyRequest, reply: FastifyReply): Promise<void> {
+  return reply.send(await catalogHome());
+}
+
 // ─── OBTER UM IMÓVEL (público) ────────────────────────────────────────────────
 
 export async function getListingById(
@@ -211,7 +221,7 @@ export async function getListingById(
       if (listing.agentId === requesterId) {
         isOwner = true;
       } else {
-        const membership = await prisma.organizationMember.findUnique({ where: { userId: requesterId } });
+        const membership = await getMembership(requesterId);
         isOwner =
           membership?.status === 'ACTIVE' && membership.organizationId === listing.organizationId &&
           (membership.role === 'OWNER' || membership.role === 'ADMIN');
@@ -236,10 +246,12 @@ export async function getListingById(
     // que alimenta o botão "Falar no WhatsApp" (canal secundário, seção 90) — remover também
     // quebraria essa funcionalidade existente sem necessidade real de privacidade adicional (o
     // link do WhatsApp já expõe o número por natureza, é um contato ativo que o dono aceitou).
-    const sanitized =
+    const visible =
       isOwner || isAdmin || !listing.owner
         ? listing
         : { ...listing, owner: { ...listing.owner, email: null } };
+    // Publicação, disponibilidade e verificação do anunciante, cada uma com seu próprio campo.
+    const sanitized = { ...visible, states: listingStates(listing) };
 
     // Piso sigiloso de negociação: omitido por padrão (lib/prisma.ts); só o próprio anunciante o
     // recebe, pra preencher a edição do anúncio.
@@ -350,7 +362,8 @@ export async function createListing(
       description: z.string().optional(),
       price: z.coerce.number().default(0),
       type: z.string(),
-      category: z.string(),
+      // Campos antigos da modalidade: só lidos quando o cliente não manda `operationType`.
+      category: z.string().optional(),
       billingCycle: z.string().optional(),
       operationType: z.enum(['SALE', 'MONTHLY_RENT', 'DAILY_RENT']).optional(),
       location: z.string().default(''),
@@ -398,10 +411,12 @@ export async function createListing(
     });
 
     const { status, buildingId, assignedAgentId, assumeBuildingLeads, ...data } = schema.parse(formData);
-    const operation = data.operationType ?? deriveOperationType(data.category, data.billingCycle);
+    // Modalidade: `operationType` é a fonte; categoria/ciclo antigos saem derivados dele.
+    const modality = resolveModality(data);
+    const operation = modality.operationType;
     omitOtherModalities(data, operation);
     if (status !== 'DRAFT') {
-      const issues = publicationIssues({ ...data, operationType: operation }, imageUrls.length);
+      const issues = publicationIssues({ ...data, ...modality }, imageUrls.length);
       if (issues.length) return reply.status(400).send({ error: issues.join(' ') });
     }
 
@@ -423,7 +438,7 @@ export async function createListing(
       return reply.status(403).send({ error: 'Somente proprietário ou administrador pode redistribuir o responsável pelo imóvel.' });
     }
     if (membership && assignedAgentId) {
-      const chosen = await prisma.organizationMember.findUnique({ where: { userId: assignedAgentId } });
+      const chosen = await getMembership(assignedAgentId);
       if (chosen && chosen.status === 'ACTIVE' && chosen.organizationId === membership.organizationId) {
         resolvedAgentId = assignedAgentId;
       }
@@ -451,13 +466,13 @@ export async function createListing(
         name: data.name,
         price: data.price,
         type: data.type,
-        category: data.category,
+        category: modality.category,
         location: data.location,
         bedrooms: data.bedrooms,
         bathrooms: data.bathrooms,
         parking: data.parking,
         description: data.description ?? null,
-        billingCycle: data.billingCycle ?? null,
+        billingCycle: modality.billingCycle,
         cep: data.cep ?? null,
         logradouro: data.logradouro ?? null,
         numero: data.numero ?? null,
@@ -491,7 +506,7 @@ export async function createListing(
         minNegotiablePrice: data.minNegotiablePrice ?? null,
         features: normalizeFeatures(data.features),
         neighborhood: data.neighborhood?.trim() || null,
-        operationType: data.operationType ?? deriveOperationType(data.category, data.billingCycle),
+        operationType: modality.operationType,
         createdById: userId,
         ownerId: membership ? null : userId,
         organizationId: membership ? membership.organizationId : null,
@@ -532,7 +547,7 @@ export async function createListing(
  * Pessoa física (sem membership) continua vendo pelo ownerId, como antes.
  */
 export async function myListingsWhere(userId: string) {
-  const membership = await prisma.organizationMember.findUnique({ where: { userId } });
+  const membership = await getMembership(userId);
   if (!membership || membership.status !== 'ACTIVE') return { ownerId: userId };
   return membership.role === 'OWNER' || membership.role === 'ADMIN'
     ? { organizationId: membership.organizationId }
@@ -556,7 +571,7 @@ export async function getMyListings(
     },
   });
 
-  return reply.send(listings);
+  return reply.send(listings.map((listing) => ({ ...listing, states: listingStates(listing) })));
 }
 
 // ─── PERMISSÃO SOBRE UM IMÓVEL DE ORGANIZAÇÃO (B2B) ──────────────────────────
@@ -572,7 +587,7 @@ export async function canManageOrgListing(
   listing: { organizationId: string | null; agentId: string | null }
 ): Promise<boolean> {
   if (!listing.organizationId) return false;
-  const membership = await prisma.organizationMember.findUnique({ where: { userId } });
+  const membership = await getMembership(userId);
   if (!membership || membership.status !== 'ACTIVE' || membership.organizationId !== listing.organizationId) return false;
   if (membership.role === 'OWNER' || membership.role === 'ADMIN') return true;
   return membership.role === 'BROKER' && listing.agentId === userId;
@@ -655,7 +670,7 @@ export async function updateListing(
   // Permissão antes de qualquer validação de conteúdo: quem não pode redistribuir o responsável
   // recebe 403, nunca um 400 de "anúncio incompleto" que esconde a recusa.
   if (listing.organizationId && assignedAgentId && assignedAgentId !== listing.agentId) {
-    const actor = await prisma.organizationMember.findUnique({ where: { userId } });
+    const actor = await getMembership(userId);
     if (!actor || actor.status !== 'ACTIVE' || !['OWNER', 'ADMIN'].includes(actor.role)) {
       return reply.status(403).send({ error: 'Somente proprietário ou administrador pode redistribuir o responsável pelo imóvel.' });
     }
@@ -669,15 +684,11 @@ export async function updateListing(
   if ('features' in updateData) updateData.features = normalizeFeatures(updateData.features);
   if ('neighborhood' in updateData) updateData.neighborhood = updateData.neighborhood?.trim() || null;
 
-  // Mantém operationType em sincronia sempre que category/billingCycle mudam (ver
-  // deriveOperationType) — essencial pras validações de Offer/Booking, que dependem dele. Se o
-  // formulário mandar `operationType` explicitamente (wizard do Sprint 4), ele sempre prevalece.
-  if (parsed.data.operationType) {
-    updateData.operationType = parsed.data.operationType;
-  } else if (updateData.category !== undefined || updateData.billingCycle !== undefined) {
-    const nextCategory = updateData.category ?? listing.category;
-    const nextBillingCycle = updateData.billingCycle !== undefined ? updateData.billingCycle : listing.billingCycle;
-    updateData.operationType = deriveOperationType(nextCategory, nextBillingCycle);
+  // Modalidade: `operationType` explícito prevalece; campos antigos sozinhos são traduzidos pela
+  // mesma regra. Os três campos são gravados juntos e coerentes — categoria e ciclo nunca mudam
+  // à parte da modalidade (validações de proposta e reserva dependem dela).
+  if (updateData.operationType !== undefined || updateData.category !== undefined || updateData.billingCycle !== undefined) {
+    Object.assign(updateData, resolveModality(updateData, listing));
   }
 
   const operation = updateData.operationType ?? listing.operationType;
@@ -701,7 +712,7 @@ export async function updateListing(
   let buildingLeadOwnershipError: string | null = null;
   if (listing.organizationId) {
     if (assignedAgentId !== undefined) {
-      const chosen = await prisma.organizationMember.findUnique({ where: { userId: assignedAgentId } });
+      const chosen = await getMembership(assignedAgentId);
       if (assignedAgentId && (!chosen || chosen.status !== 'ACTIVE' || chosen.organizationId !== listing.organizationId)) {
         return reply.status(400).send({ error: 'Escolha um membro ativo desta imobiliária.' });
       }
@@ -822,7 +833,7 @@ export async function reassignListingAgent(
     return reply.status(400).send({ error: 'Este imóvel não pertence a uma organização.' });
   }
 
-  const membership = await prisma.organizationMember.findUnique({ where: { userId } });
+  const membership = await getMembership(userId);
   if (
     !membership || membership.status !== 'ACTIVE' ||
     membership.organizationId !== listing.organizationId ||
@@ -865,7 +876,7 @@ async function requireOrgListingManager(
   if (!listing.organizationId) {
     return { error: 'Este imóvel não pertence a uma organização.', code: 400 };
   }
-  const membership = await prisma.organizationMember.findUnique({ where: { userId } });
+  const membership = await getMembership(userId);
   if (!membership || membership.status !== 'ACTIVE' || membership.organizationId !== listing.organizationId) {
     return { error: 'Sem permissão sobre este imóvel.', code: 403 };
   }
@@ -899,7 +910,7 @@ export async function approveOrgListing(
     data: { status: 'APPROVED', rejectReason: null },
   });
 
-  const actingMembership = await prisma.organizationMember.findUnique({ where: { userId } });
+  const actingMembership = await getMembership(userId);
   if (actingMembership) {
     await logOrgAudit({
       organizationId: actingMembership.organizationId,
@@ -972,7 +983,7 @@ export async function rejectOrgListing(
     data: { status: 'REJECTED', rejectReason: parsed.data.reason },
   });
 
-  const actingMembership = await prisma.organizationMember.findUnique({ where: { userId } });
+  const actingMembership = await getMembership(userId);
   if (actingMembership) {
     await logOrgAudit({
       organizationId: actingMembership.organizationId,
@@ -1028,8 +1039,7 @@ export async function duplicateListing(
       neighborhood: listing.neighborhood,
       price: listing.price,
       type: listing.type,
-      category: listing.category,
-      billingCycle: listing.billingCycle,
+      ...legacyModalityFields(resolveModality({}, listing).operationType),
       location: listing.location,
       bedrooms: listing.bedrooms,
       suites: listing.suites,
@@ -1208,7 +1218,8 @@ export async function importListings(
           prisma.listing.create({
             data: {
               ...data,
-              operationType: deriveOperationType(data.category, data.billingCycle),
+              // Planilha só tem categoria/ciclo: tradução controlada para a modalidade.
+              ...resolveModality({ category: data.category, billingCycle: data.billingCycle }),
               createdById: ownerId,
               ownerId: importMembership ? null : ownerId,
               organizationId: importMembership?.organizationId ?? null,
@@ -1248,7 +1259,7 @@ export async function deleteListing(
   // atribuído) — só quem gerencia a organização (OWNER/ADMIN) pode remover um imóvel da equipe.
   let canManageOrgHere = false;
   if (!isOwner && !isAdmin && listing.organizationId) {
-    const membership = await prisma.organizationMember.findUnique({ where: { userId } });
+    const membership = await getMembership(userId);
     canManageOrgHere =
       membership?.status === 'ACTIVE' && membership.organizationId === listing.organizationId &&
       (membership.role === 'OWNER' || membership.role === 'ADMIN');

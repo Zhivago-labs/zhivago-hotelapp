@@ -49,7 +49,7 @@ export async function createReview(request: FastifyRequest, reply: FastifyReply)
   // Verifica se o imóvel existe e se é de aluguel
   const listing = await prisma.listing.findUnique({ where: { id: listingId } });
   if (!listing) return reply.status(404).send({ error: 'Imóvel não encontrado.' });
-  if (listing.category !== 'aluguel') return reply.status(400).send({ error: 'Avaliações só estão disponíveis para aluguel.' });
+  if (listing.operationType === 'SALE') return reply.status(400).send({ error: 'Avaliações só estão disponíveis para aluguel.' });
 
   const eligibility = await getReviewEligibility(userId, listingId, bookingId);
   if (!eligibility.canReview) {

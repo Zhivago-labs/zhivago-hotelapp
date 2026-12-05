@@ -9,6 +9,7 @@ import { sendNotification } from '../services/notification.service.js';
 import { findOrCreateCustomerConversation } from '../lib/conversations.js';
 import { CHAT_BLOCKED_MESSAGE, canRemoveChatBlock, chatBlocksBetween, isChatBlocked } from '../lib/chat-blocks.js';
 import { adminMayAccessConversation, logModerationAccess, REPORT_REASONS, REPORT_REASON_LABELS, emitToAdmins, moderatedConversationWhere, notifyAdmins, syncReportedFlag } from '../lib/chat-reports.js';
+import { getMembership } from '../lib/organizations.js';
 
 const LEAD_STATUSES_WITHOUT_NEGOTIATE_COMMAND = new Set(['NEGOTIATION', 'WON', 'LOST']);
 const COMMAND_BY_TRIGGER = Object.fromEntries(CHAT_COMMANDS.map((c) => [c.trigger, c]));
@@ -774,7 +775,7 @@ export async function blockConversation(request: FastifyRequest, reply: FastifyR
 
   let data: { blockerId: string; blockerOrganizationId?: string; blockedUserId?: string; blockedOrganizationId?: string };
   if (organizationId) {
-    const member = await prisma.organizationMember.findUnique({ where: { userId } });
+    const member = await getMembership(userId);
     const isTeam = !!member && member.status === 'ACTIVE' && member.organizationId === organizationId;
     if (isTeam) {
       const team = await prisma.organizationMember.findMany({
@@ -820,7 +821,7 @@ export async function blockConversation(request: FastifyRequest, reply: FastifyR
 /** Bloqueios feitos por mim + (se sou da equipe de uma imobiliária) os feitos em nome dela. */
 export async function listBlocks(request: FastifyRequest, reply: FastifyReply) {
   const { id: userId } = request.user as { id: string };
-  const member = await prisma.organizationMember.findUnique({ where: { userId } });
+  const member = await getMembership(userId);
   const organizationId = member?.status === 'ACTIVE' ? member.organizationId : null;
 
   const blocks = await prisma.chatBlock.findMany({

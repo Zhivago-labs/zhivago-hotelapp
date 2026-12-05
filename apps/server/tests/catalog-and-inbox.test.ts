@@ -19,7 +19,7 @@ after(() => app.close());
 const headers = { authorization: 'Bearer ' + app.jwt.sign({ id: 'viewer' }) };
 const member = { id: 'member', userId: 'viewer', role: 'BROKER', status: 'ACTIVE', organizationId: 'agency' };
 persistence.user = { findUnique: async () => ({ id: 'viewer', role: 'USER', status: 'ACTIVE', accountType: 'AGENCY' }) };
-persistence.organizationMember = { findUnique: async () => member };
+persistence.organizationMember = { findFirst: async () => member };
 
 test('the agency inbox and the global classifier use the same membership, assignment and customer constraints', async () => {
   const conversation = (id: string, customer: string, agency: string | null) => ({

@@ -2,7 +2,7 @@ import type { FastifyRequest, FastifyReply } from 'fastify';
 import { randomInt } from 'node:crypto';
 import { z } from 'zod';
 import { prisma } from '../lib/prisma.js';
-import { getMembership } from '../lib/organizations.js';
+import { getActiveMembership, joinOrganizationTx } from '../lib/organizations.js';
 import { sendNotification } from '../services/notification.service.js';
 
 // ─── CÓDIGO DE CONVITE DA IMOBILIÁRIA ────────────────────────────────────────────────────────
@@ -84,14 +84,13 @@ export async function createJoinRequest(request: FastifyRequest, reply: FastifyR
     return reply.status(404).send({ error: 'Código não encontrado. Confira com a sua imobiliária.' });
   }
 
-  const membership = await getMembership(userId);
-  if (membership?.status === 'ACTIVE') {
-    return reply.status(409).send({ error: 'Você já faz parte de uma imobiliária.' });
-  }
-  // OrganizationMember.userId é único: quem foi removido de OUTRA imobiliária mantém a linha
-  // (histórico do CRM) e não pode entrar numa nova. Voltar para a mesma é permitido (reativa).
-  if (membership && membership.organizationId !== organization.id) {
-    return reply.status(409).send({ error: 'Sua conta já esteve vinculada a outra imobiliária. Fale com o suporte para trocar.' });
+  // Um vínculo ativo por vez. Quem saiu de outra imobiliária pode entrar numa nova (o vínculo
+  // antigo fica como histórico da equipe anterior); voltar para a mesma reativa o antigo.
+  const membership = await getActiveMembership(userId);
+  if (membership) {
+    return reply.status(409).send({ error: membership.organizationId === organization.id
+      ? 'Você já faz parte desta imobiliária.'
+      : 'Você ainda faz parte de outra imobiliária. Saia da equipe atual antes de pedir para entrar em outra.' });
   }
 
   const pending = await prisma.organizationJoinRequest.findFirst({ where: { userId, status: 'PENDING' }, select: { organizationId: true } });
@@ -173,21 +172,24 @@ export async function approveJoinRequest(request: FastifyRequest, reply: Fastify
   const joinRequest = await findPendingForOrg(request);
   if (!joinRequest) return reply.status(404).send({ error: 'Pedido não encontrado ou já respondido.' });
 
-  const membership = await getMembership(joinRequest.userId);
-  if (membership && (membership.status === 'ACTIVE' || membership.organizationId !== joinRequest.organizationId)) {
+  const membership = await getActiveMembership(joinRequest.userId);
+  if (membership) {
     // Entrou em outro lugar (ex.: convite por e-mail) depois de pedir: o pedido perde o sentido.
     await prisma.organizationJoinRequest.update({ where: { id: joinRequest.id }, data: { status: 'CANCELLED', decidedAt: new Date() } });
     return reply.status(409).send({ error: 'Essa pessoa já faz parte de uma imobiliária.' });
   }
 
   const decided = { status: 'APPROVED', decidedBy: deciderId, decidedAt: new Date() };
-  await prisma.$transaction([
-    membership
-      ? prisma.organizationMember.update({ where: { id: membership.id }, data: { status: 'ACTIVE', role: 'BROKER', receiveLeads: true } })
-      : prisma.organizationMember.create({ data: { userId: joinRequest.userId, organizationId: joinRequest.organizationId, role: 'BROKER' } }),
-    prisma.organizationJoinRequest.update({ where: { id: joinRequest.id }, data: decided }),
-    prisma.user.update({ where: { id: joinRequest.userId }, data: { accountType: 'AGENCY', onboardingCompleted: true } }),
-  ]);
+  try {
+    await prisma.$transaction(async (tx) => {
+      await joinOrganizationTx(tx, { userId: joinRequest.userId, organizationId: joinRequest.organizationId, role: 'BROKER' });
+      await tx.organizationJoinRequest.update({ where: { id: joinRequest.id }, data: decided });
+      await tx.user.update({ where: { id: joinRequest.userId }, data: { accountType: 'AGENCY', onboardingCompleted: true } });
+    });
+  } catch (err) {
+    if ((err as { code?: string }).code === 'P2002') return reply.status(409).send({ error: 'Essa pessoa já faz parte de uma imobiliária.' });
+    throw err;
+  }
   await sendNotification({
     userId: joinRequest.userId,
     title: 'Pedido aprovado',

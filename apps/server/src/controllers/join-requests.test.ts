@@ -44,7 +44,8 @@ const pick = (row: Row | undefined, select?: Row): Row | null => {
 };
 let seq = 0;
 (globalThis as unknown as { prisma: unknown }).prisma = {
-  $transaction: async (ops: Promise<unknown>[]) => Promise.all(ops),
+  $transaction: async (ops: Promise<unknown>[] | ((tx: unknown) => Promise<unknown>)) =>
+    typeof ops === 'function' ? ops((globalThis as unknown as { prisma: unknown }).prisma) : Promise.all(ops),
   user: {
     findUnique: async ({ where, select }: Row) => pick(db.users.find((u) => u.id === where.id), select),
     update: async ({ where, data }: Row) => Object.assign(db.users.find((u) => u.id === where.id)!, data),
@@ -58,7 +59,12 @@ let seq = 0;
     },
   },
   organizationMember: {
-    findUnique: async ({ where }: Row) => pick(db.members.find((m) => m.userId === where.userId)),
+    findFirst: async ({ where }: Row) => pick([...db.members].reverse().find((m) => match(m, where))),
+    upsert: async ({ where, create, update }: Row) => {
+      const found = db.members.find((m) => m.userId === where.userId_organizationId.userId && m.organizationId === where.userId_organizationId.organizationId);
+      if (found) return Object.assign(found, update);
+      const row = { id: `m${++seq}`, status: 'ACTIVE', receiveLeads: true, ...create }; db.members.push(row); return row;
+    },
     findMany: async ({ where, select }: Row) => db.members.filter((m) => match(m, where)).map((m) => pick(m, select)),
     create: async ({ data }: Row) => { const row = { id: `m${++seq}`, status: 'ACTIVE', receiveLeads: true, ...data }; db.members.push(row); return row; },
     update: async ({ where, data }: Row) => Object.assign(db.members.find((m) => m.id === where.id)!, data),
@@ -119,7 +125,7 @@ test('código de convite da imobiliária com aprovação do dono', async (t) => 
       assert.equal((await app.inject({ url: '/organizations/join-requests/me', headers: as('personal') })).json().status, 'PENDING');
     });
 
-    await t.test('quem já é membro ativo ou foi de outra imobiliária não pode pedir', async () => {
+    await t.test('quem ainda é membro ativo (desta ou de outra imobiliária) não pode pedir', async () => {
       assert.equal((await app.inject({ method: 'POST', url: '/organizations/join-requests', headers: as('other-owner'), payload: { code } })).statusCode, 409);
       assert.equal((await app.inject({ method: 'POST', url: '/organizations/join-requests', headers: as('broker'), payload: { code } })).statusCode, 409);
     });

@@ -13,6 +13,7 @@ import {
   declineInvite,
   cancelInvite,
   removeMember,
+  leaveOrganization,
   getOrganizationListings,
   getMyAssignedListings,
   updateLeadDistributionMode,
@@ -86,6 +87,9 @@ export async function organizationsRoutes(app: FastifyInstance): Promise<void> {
     { preHandler: [authenticate, requireOrgRole('OWNER', 'ADMIN')] },
     removeMember
   );
+
+  // POST /organizations/leave — sair da equipe por conta própria (qualquer integrante, menos o proprietário)
+  app.post('/organizations/leave', { preHandler: [authenticate] }, leaveOrganization);
 
   // GET /organizations/listings — todos os imóveis da organização (requer OWNER/ADMIN/MANAGER/ASSISTANT)
   app.get(

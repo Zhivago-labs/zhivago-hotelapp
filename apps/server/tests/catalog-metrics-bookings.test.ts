@@ -52,7 +52,7 @@ test('organization metrics separate active members and attributed alumni across 
   const members = [member('rosa', 'a'), member('former', 'a', 'INACTIVE'), member('no-history', 'a', 'INACTIVE'), member('other', 'b')];
   const at = new Date('2026-10-01T10:00Z');
   Object.assign(persistence, { user, organizationMember: {
-    findUnique: async ({ where }: any) => members.find(m => m.id === where.userId),
+    findFirst: async ({ where }: any) => members.find(m => m.id === where.userId && (!where.status || m.status === where.status)),
     findMany: async ({ where }: any) => members.filter(m => m.organizationId === where.organizationId && where.role.in.includes(m.role)),
   }, lead: { groupBy: async () => [], findMany: async () => [] }, leadAssignment: {
     findMany: async ({ where }: any) => {

@@ -7,6 +7,7 @@ import { saveUpload } from '../lib/storage.js';
 import { effectiveBookingPrice, bookingPhase } from '../lib/bookings.js';
 import { myListingsWhere } from './listings.controller.js';
 import { catalogListing } from '../lib/catalog-listing.js';
+import { getMembership } from '../lib/organizations.js';
 
 /**
  * "Propostas e acordos" do cliente (venda e locação mensal). Aceitar um valor NÃO é compra
@@ -503,7 +504,7 @@ export async function updateShowcase(request: FastifyRequest, reply: FastifyRepl
  * sem organização (edita o próprio usuário). Membro de organização com outro papel, ou inativo, não.
  */
 async function resolveShowcaseTarget(userId: string): Promise<{ organizationId: string | null } | { error: string }> {
-  const membership = await prisma.organizationMember.findUnique({ where: { userId } });
+  const membership = await getMembership(userId);
   if (membership) {
     if (membership.status !== 'ACTIVE' || !['OWNER', 'ADMIN'].includes(membership.role)) {
       return { error: 'Sem permissão para editar a imobiliária.' };

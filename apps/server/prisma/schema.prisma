@@ -61,11 +61,11 @@ model User {
   negotiations     Negotiation[]
   devices       UserDevice[]
 
-  // B2B (Organization/OrganizationMember) — v1: um usuário pertence a no máximo uma organização
-  // ativa, daí @unique em OrganizationMember.userId; elimina a necessidade de um conceito de
-  // "organização ativa" na sessão/JWT. Documentado como escolha de V1, não limite definitivo —
-  // ver docs/crm-b2b-organizacoes-leads.md, seção "Multi-organização".
-  organizationMembership OrganizationMember?
+  // B2B (Organization/OrganizationMember): no máximo UM vínculo ATIVO por vez (índice único parcial
+  // na migration 20261208000000_member_history), com os vínculos anteriores preservados — o
+  // corretor que muda de imobiliária leva a conta e deixa o histórico com a equipe antiga. Sem
+  // "organização ativa" na sessão: o vínculo ativo é o único que dá permissão (lib/organizations.ts).
+  organizationMemberships OrganizationMember[]
   organizationJoinRequests OrganizationJoinRequest[]
   leads                  Lead[]
   adminActionLogs        AdminActionLog[]
@@ -448,8 +448,12 @@ model OrganizationMember {
   // sempre precisa sobrar alguém que possa receber.
   receiveLeads Boolean @default(true)
 
-  userId String @unique // v1: um usuário pertence a no máximo uma organização (ver User.organizationMembership)
+  // Um vínculo por imobiliária (voltar para a mesma reativa o antigo) e no máximo um ATIVO por
+  // pessoa (índice único parcial `OrganizationMember_userId_active_key`, só em SQL).
+  userId String
   user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+  // Quando saiu da equipe (removido ou por conta própria). Null enquanto ativo.
+  leftAt DateTime?
 
   organizationId String
   organization   Organization @relation("OrganizationMembers", fields: [organizationId], references: [id], onDelete: Cascade)
@@ -471,7 +475,9 @@ model OrganizationMember {
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
+  @@unique([userId, organizationId])
   @@index([organizationId])
+  @@index([userId])
 }
 
 // ─── EMPREENDIMENTO (seção 8 da spec) ────────────────────────────────────────

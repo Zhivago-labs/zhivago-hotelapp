@@ -15,11 +15,19 @@ import {
   approveOrgListing,
   rejectOrgListing,
   relistListing,
+  searchListings,
+  getCatalogRegions,
+  getCatalogHome,
 } from '../controllers/listings.controller.js';
 
 export async function listingsRoutes(app: FastifyInstance): Promise<void> {
   // GET /listings — lista imóveis aprovados (público)
   app.get('/listings', getListings);
+
+  // Busca do catálogo no banco (filtros, modalidade, preço por unidade, paginação) — usada pelo site.
+  app.get('/catalog/search', searchListings);
+  app.get('/catalog/regions', getCatalogRegions);
+  app.get('/catalog/home', getCatalogHome);
 
   // GET /listings/:id — detalhe do imóvel (público)
   app.get('/listings/:id', getListingById);

@@ -1,16 +1,17 @@
 import type { FastifyRequest, FastifyReply } from 'fastify';
 import { z } from 'zod';
 import { prisma } from '../lib/prisma.js';
+import { listingStates } from '../lib/listing-states.js';
 import { validationIssues } from '../lib/validation.js';
-import { generateInviteToken, inviteExpiresAt, getMembership, logOrgAudit, type OrgRole } from '../lib/organizations.js';
+import { generateInviteToken, inviteExpiresAt, getMembership, getActiveMembership, joinOrganizationTx, logOrgAudit, type OrgRole } from '../lib/organizations.js';
 import { sendNotification } from '../services/notification.service.js';
+import { departMemberTx } from '../lib/member-departure.js';
 import { sendOrganizationInviteEmail } from '../lib/mail.js';
 import {
   SLA_OVERDUE_HOURS,
   LEAD_DISTRIBUTION_ROLES,
   LOST_REASONS,
   CLOSED_LEAD_STATUSES,
-  planAndApplyMemberDeparture,
   percentile,
 } from '../lib/leads.js';
 
@@ -36,7 +37,8 @@ export async function createOrganization(
     return reply.status(403).send({ error: 'Criar uma organização é exclusivo para contas Imobiliária.' });
   }
 
-  const existingMembership = await getMembership(userId);
+  // Um vínculo ativo por vez: quem saiu de uma equipe (vínculo inativo) pode abrir a própria.
+  const existingMembership = await getActiveMembership(userId);
   if (existingMembership) {
     return reply.status(409).send({ error: 'Você já pertence a uma organização.' });
   }
@@ -71,8 +73,9 @@ export async function getMyOrganization(
 ): Promise<void> {
   const { id: userId } = request.user as { id: string };
 
-  const membership = await prisma.organizationMember.findUnique({
-    where: { userId },
+  // Só o vínculo ativo abre a área da imobiliária; os anteriores ficam só como histórico.
+  const membership = await prisma.organizationMember.findFirst({
+    where: { userId, status: 'ACTIVE' },
     include: {
       organization: {
         include: {
@@ -86,14 +89,14 @@ export async function getMyOrganization(
     },
   });
 
-  // Um membro removido (INACTIVE, ver `removeMember`) mantém a linha por integridade do
-  // histórico de CRM, mas não deve mais enxergar a organização por aqui — mesmo tratamento de
-  // "não pertence a nenhuma" que alguém que nunca entrou recebe.
-  if (membership && membership.status !== 'ACTIVE') {
+  // Um membro que saiu (INACTIVE, ver `departMemberTx`) mantém a linha por integridade do
+  // histórico de CRM, mas não enxerga mais a organização por aqui — mesmo tratamento de "não
+  // pertence a nenhuma" que alguém que nunca entrou recebe (e não ganha organização automática).
+  if (!membership && (await getMembership(userId))) {
     return reply.status(404).send({ error: 'Você não pertence a nenhuma organização.' });
   }
 
-  if (!membership || membership.status !== 'ACTIVE') {
+  if (!membership) {
     // Para contas AGENCY que já preencheram CNPJ no cadastro (Fase A "de verdade"), auto-inicializa
     // a organização com esses dados. Checar `document` (não só `accountType`) evita criar uma
     // organização fantasma para alguém que só virou AGENCY por ter aceitado um convite (ver
@@ -156,7 +159,8 @@ export async function inviteMember(
 
   const targetUser = await prisma.user.findUnique({ where: { email } });
   if (targetUser) {
-    const targetMembership = await getMembership(targetUser.id);
+    // Um vínculo ativo por vez: quem saiu de outra equipe (ou desta) pode ser convidado de novo.
+    const targetMembership = await getActiveMembership(targetUser.id);
     if (targetMembership) {
       return reply.status(409).send({
         error: targetMembership.organizationId === membership.organizationId
@@ -263,21 +267,28 @@ export async function acceptInvite(
     return reply.status(403).send({ error: 'Este convite não pertence à sua conta.' });
   }
 
-  const existingMembership = await getMembership(userId);
+  const existingMembership = await getActiveMembership(userId);
   if (existingMembership) {
-    return reply.status(409).send({ error: 'Você já pertence a uma organização.' });
+    return reply.status(409).send({
+      error: existingMembership.organizationId === invite.organizationId
+        ? 'Você já faz parte desta imobiliária.'
+        : 'Você ainda faz parte de outra imobiliária. Saia da equipe atual antes de aceitar o convite.',
+    });
   }
 
-  const [member] = await prisma.$transaction([
-    prisma.organizationMember.create({
-      data: { userId, organizationId: invite.organizationId, role: invite.role },
-      include: { organization: true },
-    }),
-    prisma.organizationInvite.update({ where: { id: invite.id }, data: { acceptedAt: new Date() } }),
-    prisma.user.update({ where: { id: userId }, data: { accountType: 'AGENCY' } }),
-  ]);
-
-  return reply.status(201).send(member);
+  try {
+    const member = await prisma.$transaction(async (tx) => {
+      const joined = await joinOrganizationTx(tx, { userId, organizationId: invite.organizationId, role: invite.role });
+      await tx.organizationInvite.update({ where: { id: invite.id }, data: { acceptedAt: new Date() } });
+      await tx.user.update({ where: { id: userId }, data: { accountType: 'AGENCY' } });
+      return tx.organizationMember.findUniqueOrThrow({ where: { id: joined.id }, include: { organization: true } });
+    });
+    return reply.status(201).send(member);
+  } catch (err) {
+    // Corrida com outro aceite/aprovação: o índice de um vínculo ativo por pessoa barrou.
+    if ((err as { code?: string }).code === 'P2002') return reply.status(409).send({ error: 'Você já pertence a uma organização.' });
+    throw err;
+  }
 }
 
 // ─── RECUSAR CONVITE (requer auth + e-mail do usuário bater com o do convite) ────────────────
@@ -343,7 +354,7 @@ export async function removeMember(
   }
 
   const targetMembership = await getMembership(targetUserId);
-  if (!targetMembership || targetMembership.organizationId !== membership.organizationId) {
+  if (!targetMembership || targetMembership.status !== 'ACTIVE' || targetMembership.organizationId !== membership.organizationId) {
     return reply.status(404).send({ error: 'Esse usuário não é membro da sua organização.' });
   }
   if (targetMembership.role === 'OWNER') {
@@ -363,52 +374,79 @@ export async function removeMember(
   // mas só se ele estiver recebendo) ou vai para a fila da gestão — nunca para alguém pausado.
   // Encerradas mantêm a atribuição de encerramento para histórico. Falhou → nada muda.
   //
-  // Nunca apaga o `OrganizationMember`: `LeadAssignment.brokerId`/`LeadInteraction.memberId`/
-  // `Visit.brokerId` são FKs `ON DELETE RESTRICT` — um `delete` aqui falhava (violação de FK, sem
-  // tratamento) assim que o membro já tivesse qualquer histórico de CRM, e a remoção nunca
-  // acontecia de fato. Em vez disso, marca `INACTIVE`: sai da equipe/distribuição de leads
-  // (`resolveLeadAccess`/`canViewLeadAccess`/`requireOrgRole` já exigem ACTIVE) e some da listagem
-  // (`getMyOrganization` abaixo), mas o histórico continua íntegro. Trade-off aceito, mesmo espírito
-  // do `userId @unique` de V1 já documentado: essa pessoa não pode ser convidada/entrar em outra
-  // organização depois — revisitar se isso virar um problema real.
-  const { reassignedListings, plan } = await prisma.$transaction(
-    async (tx) => {
-      const { count } = await tx.listing.updateMany({
-        where: { organizationId: membership.organizationId, agentId: targetUserId },
-        data: { agentId: owner.userId },
-      });
-      const leadPlan = await planAndApplyMemberDeparture(tx, { departing: targetMembership, actorMemberId: membership.id });
-      await tx.organizationMember.update({
-        where: { userId: targetUserId },
-        data: { status: 'INACTIVE', receiveLeads: false },
-      });
-      // Quem entrou por convite/pedido virou AGENCY só por isso (`acceptInvite`/`approveJoinRequest`)
-      // — ao sair, volta a ser conta pessoal. `document` só é gravado para quem se cadastrou como
-      // imobiliária de verdade (`register`/`completeOnboarding`), então ele distingue os dois casos.
-      await tx.user.updateMany({
-        where: { id: targetUserId, accountType: 'AGENCY', document: null },
-        data: { accountType: 'INDIVIDUAL' },
-      });
-      return { reassignedListings: count, plan: leadPlan };
-    },
+  // Nunca apaga o `OrganizationMember` (atribuições, interações e visitas apontam para ele): marca
+  // INATIVO com a data de saída, transfere o atendimento e revoga o acesso às conversas dos
+  // clientes da equipe (lib/member-departure.ts). A conta segue com a pessoa, livre para entrar em
+  // outra imobiliária; o histórico fica com esta.
+  const result = await prisma.$transaction(
+    (tx) => departMemberTx(tx, { departing: targetMembership, actorMemberId: membership.id, owner }),
     { timeout: 60_000, maxWait: 10_000 }
   );
-
-  const summary = {
-    reassignedLeads: plan.filter((p) => p.outcome === 'REASSIGNED').length,
-    queuedLeads: plan.filter((p) => p.outcome === 'QUEUED').length,
-    keptClosedLeads: plan.filter((p) => p.outcome === 'KEPT_CLOSED').length,
-  };
+  const { plan, ...summary } = result;
   await logOrgAudit({
     organizationId: membership.organizationId,
     actorMemberId: membership.id,
     action: 'MEMBER_REMOVED',
     entityType: 'MEMBER',
     entityId: targetMembership.id,
-    metadata: { reassignedListings, ...summary, plan },
+    metadata: { ...summary, plan },
   });
 
-  return reply.send({ removed: true, reassignedListings, ...summary });
+  return reply.send({ removed: true, ...summary });
+}
+
+// ─── SAIR DA EQUIPE (o próprio integrante) ───────────────────────────────────────────────────
+
+/**
+ * POST /organizations/leave — o corretor (ou outro integrante que não seja o proprietário) sai da
+ * imobiliária por conta própria, com a mesma transferência de atendimento e revogação de acesso
+ * da remoção. Depois disso pode aceitar convite ou pedir para entrar em outra imobiliária.
+ */
+export async function leaveOrganization(
+  request: FastifyRequest,
+  reply: FastifyReply
+): Promise<void> {
+  const { id: userId } = request.user as { id: string };
+  const departing = await getActiveMembership(userId);
+  if (!departing) return reply.status(404).send({ error: 'Você não faz parte de nenhuma imobiliária.' });
+  if (departing.role === 'OWNER') {
+    return reply.status(409).send({ error: 'O proprietário não pode sair da própria imobiliária. Fale com o suporte para transferir a propriedade.' });
+  }
+  const owner = await prisma.organizationMember.findFirst({
+    where: { organizationId: departing.organizationId, role: 'OWNER', status: 'ACTIVE' },
+  });
+  if (!owner) return reply.status(409).send({ error: 'A imobiliária precisa de um proprietário ativo para receber seus atendimentos. Fale com a gestão.' });
+
+  const result = await prisma.$transaction(
+    (tx) => departMemberTx(tx, { departing, actorMemberId: departing.id, owner }),
+    { timeout: 60_000, maxWait: 10_000 }
+  );
+  const { plan, ...summary } = result;
+  await logOrgAudit({
+    organizationId: departing.organizationId,
+    actorMemberId: departing.id,
+    action: 'MEMBER_LEFT',
+    entityType: 'MEMBER',
+    entityId: departing.id,
+    metadata: { ...summary, plan },
+  });
+
+  const [person, managers] = await Promise.all([
+    prisma.user.findUnique({ where: { id: userId }, select: { name: true } }),
+    prisma.organizationMember.findMany({
+      where: { organizationId: departing.organizationId, status: 'ACTIVE', role: { in: ['OWNER', 'ADMIN', 'MANAGER'] } },
+      select: { userId: true },
+    }),
+  ]);
+  const moved = summary.reassignedLeads + summary.queuedLeads;
+  await Promise.all(managers.map((manager) => sendNotification({
+    userId: manager.userId,
+    title: 'Integrante saiu da equipe',
+    message: `${person?.name ?? 'Um integrante'} saiu da equipe.${moved ? ` ${moved} atendimento(s) em andamento foram redistribuídos ou estão na fila.` : ''}`,
+    type: 'INFO',
+  })));
+
+  return reply.send({ left: true, ...summary });
 }
 
 // ─── IMÓVEIS DA ORGANIZAÇÃO (requer OWNER/ADMIN/MANAGER) ─────────────────────────────────────
@@ -429,7 +467,7 @@ export async function getOrganizationListings(
     },
   });
 
-  return reply.send(listings);
+  return reply.send(listings.map((listing) => ({ ...listing, states: listingStates(listing) })));
 }
 
 // ─── IMÓVEIS ATRIBUÍDOS A MIM (requer pertencer a uma organização, qualquer papel) ────────────

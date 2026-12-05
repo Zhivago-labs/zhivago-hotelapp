@@ -19,7 +19,7 @@ let membership: any = null;
 let accountType = 'AGENCY';
 let writes: any[] = [];
 (prisma.user.findUnique as any) = async () => ({ id: 'viewer', email: 'test@example.test', role: 'USER', status: 'ACTIVE', tokenVersion: 0, accountType });
-(prisma.organizationMember.findUnique as any) = async () => membership;
+(prisma.organizationMember.findFirst as any) = async () => membership;
 (prisma.organization.update as any) = async (args: any) => { writes.push(args); return {}; };
 (prisma.user.update as any) = async (args: any) => { writes.push(args); return {}; };
 await app.register(usersRoutes);

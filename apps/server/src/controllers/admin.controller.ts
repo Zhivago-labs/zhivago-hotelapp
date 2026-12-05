@@ -81,8 +81,8 @@ export async function getStats(
     }),
     prisma.listing.count({ where: { type: 'casa' } }),
     prisma.listing.count({ where: { type: 'apartamento' } }),
-    prisma.listing.count({ where: { category: 'aluguel' } }),
-    prisma.listing.count({ where: { category: 'venda' } }),
+    prisma.listing.count({ where: { operationType: { in: ['MONTHLY_RENT', 'DAILY_RENT'] } } }),
+    prisma.listing.count({ where: { operationType: 'SALE' } }),
   ]);
   const openReports = await prisma.conversationReport.count({ where: { status: 'OPEN' } });
 
@@ -140,7 +140,7 @@ export async function getAllUsers(
   // corretor/gerente de uma organização já verificada aparecia de novo aqui como se fosse dono de
   // uma imobiliária própria pendente de revisão.
   if (query.accountType === 'AGENCY') {
-    where['organizationMembership'] = null;
+    where['organizationMemberships'] = { none: {} };
   }
   if (query.search) {
     where['OR'] = [

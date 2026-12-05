@@ -10,7 +10,7 @@ const prisma = {
     update: async (args: any): Promise<any> => { stored = args.data; return { id: 'L1', ...args.data }; },
   },
   listingImage: { count: async (_args: any): Promise<number> => 1 },
-  organizationMember: { findUnique: async (_args: any): Promise<any> => null },
+  organizationMember: { findUnique: async (_args: any): Promise<any> => null, findFirst: async (_args: any): Promise<any> => null },
 };
 (globalThis as unknown as { prisma: unknown }).prisma = prisma;
 const { normalizeFeatures, updateListing } = await import('./listings.controller.js');

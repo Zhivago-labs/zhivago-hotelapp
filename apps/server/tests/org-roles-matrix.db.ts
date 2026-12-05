@@ -84,7 +84,7 @@ try {
   const conv = await openConv(roles.CLIENT);
   const lead = await prisma.lead.findUniqueOrThrow({ where: { userId_listingId: { userId: roles.CLIENT.id, listingId: listing.id } } });
   const assignment = await prisma.leadAssignment.findFirstOrThrow({ where: { leadId: lead.id, unassignedAt: null } });
-  const brokerMember = await prisma.organizationMember.findUniqueOrThrow({ where: { userId: roles.BROKER.id } });
+  const brokerMember = await prisma.organizationMember.findFirstOrThrow({ where: { userId: roles.BROKER.id, status: 'ACTIVE' } });
   assert.equal(assignment.brokerId, brokerMember.id, 'lead vai para o corretor do imóvel');
 
   // ─── Matriz esperada (regras atuais) ──────────────────────────────────────

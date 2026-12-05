@@ -13,7 +13,7 @@ const prisma = {
     create: (args: any) => { ops.push(`create ${args.data.url}->${args.data.order}`); return args; },
     findMany: async (_args: any): Promise<any> => [],
   },
-  organizationMember: { findUnique: async (_args: any): Promise<any> => null },
+  organizationMember: { findUnique: async (_args: any): Promise<any> => null, findFirst: async (_args: any): Promise<any> => null },
   $transaction: async (list: unknown[]) => { ops.push(`tx(${list.length})`); return list; },
 };
 (globalThis as unknown as { prisma: unknown }).prisma = prisma;

@@ -1,6 +1,6 @@
 import type { FastifyReply, FastifyRequest } from 'fastify';
 import { randomBytes } from 'node:crypto';
-import type { Prisma } from '@prisma/client';
+import type { OrganizationMember, Prisma } from '@prisma/client';
 import { prisma } from './prisma.js';
 
 export const ORG_ROLES = ['OWNER', 'ADMIN', 'MANAGER', 'BROKER', 'ASSISTANT'] as const;
@@ -8,8 +8,41 @@ export type OrgRole = (typeof ORG_ROLES)[number];
 
 const INVITE_EXPIRY_MS = 7 * 24 * 60 * 60 * 1000; // 7 dias
 
-export function getMembership(userId: string) {
-  return prisma.organizationMember.findUnique({ where: { userId } });
+type MemberClient = Prisma.TransactionClient | typeof prisma;
+
+/**
+ * Vínculo de uma pessoa com imobiliária: o ATIVO (no máximo um, garantido por índice único parcial)
+ * ou, se não houver, o mais recente — quem saiu continua com o histórico, sem permissão nenhuma
+ * (todas as verificações exigem `status === 'ACTIVE'`). Corretor que muda de imobiliária tem um
+ * vínculo inativo por equipe anterior e um ativo na atual.
+ */
+export async function getMembership(userId: string, client: MemberClient = prisma) {
+  return (
+    (await client.organizationMember.findFirst({ where: { userId, status: 'ACTIVE' } })) ??
+    (await client.organizationMember.findFirst({ where: { userId }, orderBy: [{ updatedAt: 'desc' }, { createdAt: 'desc' }] }))
+  );
+}
+
+/**
+ * Entrada numa equipe (convite aceito ou pedido aprovado): volta para a mesma imobiliária reativa
+ * o vínculo antigo (histórico de CRM continua ligado a ele); outra imobiliária ganha um vínculo
+ * novo. O índice único parcial impede dois vínculos ativos ao mesmo tempo — quem ainda está ativo
+ * em outra equipe precisa sair antes (o chamador confere e responde 409).
+ */
+export function joinOrganizationTx(
+  db: MemberClient,
+  { userId, organizationId, role }: { userId: string; organizationId: string; role: string }
+) {
+  return (db as Prisma.TransactionClient).organizationMember.upsert({
+    where: { userId_organizationId: { userId, organizationId } },
+    create: { userId, organizationId, role },
+    update: { status: 'ACTIVE', role, receiveLeads: true, leftAt: null },
+  });
+}
+
+/** Só o vínculo que dá permissão agora. */
+export function getActiveMembership(userId: string, client: MemberClient = prisma) {
+  return client.organizationMember.findFirst({ where: { userId, status: 'ACTIVE' } });
 }
 
 export function generateInviteToken(): string {
@@ -25,7 +58,8 @@ export type OrgAuditAction =
   | 'BUILDING_BACKUP_CHANGED'
   | 'LISTING_ORG_APPROVED'
   | 'LISTING_ORG_REJECTED'
-  | 'MEMBER_REMOVED';
+  | 'MEMBER_REMOVED'
+  | 'MEMBER_LEFT';
 
 /**
  * Auditoria de ações estruturais do CRM B2B (seção 125 da spec) — responsabilidade de
