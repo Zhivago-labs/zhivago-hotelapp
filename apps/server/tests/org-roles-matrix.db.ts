@@ -88,7 +88,8 @@ try {
   assert.equal(assignment.brokerId, brokerMember.id, 'lead vai para o corretor do imóvel');
 
   // ─── Matriz esperada (regras atuais) ──────────────────────────────────────
-  // readConv: só participantes (cliente + responsável); moderação só com denúncia (abaixo).
+  // readConv: participantes (cliente + responsável) e a equipe que responde pelo atendimento
+  //   (OWNER/ADMIN/MANAGER, só leitura); moderação da plataforma só com denúncia (abaixo).
   // leadView: OWNER/ADMIN/MANAGER/ASSISTANT qualquer lead; BROKER só o próprio.
   // leadNote: igual, menos ASSISTANT (lê, não altera).
   // editListing: OWNER/ADMIN da organização e o corretor do imóvel.
@@ -98,7 +99,7 @@ try {
   //   encerrar é só do lado da imobiliária (cliente não encerra).
   const yes = (...r: Role[]) => (role: Role) => r.includes(role);
   const matrix: Record<string, (role: Role) => boolean> = {
-    readConv: yes('BROKER', 'CLIENT'),
+    readConv: yes('OWNER', 'ADMIN', 'MANAGER', 'BROKER', 'CLIENT'),
     leadView: yes('OWNER', 'ADMIN', 'MANAGER', 'ASSISTANT', 'BROKER'),
     leadNote: yes('OWNER', 'ADMIN', 'MANAGER', 'BROKER'),
     editListing: yes('OWNER', 'ADMIN', 'BROKER'),
@@ -123,6 +124,17 @@ try {
       if (!viaOrg && l.ownerId !== u.id) mismatches.push(`${role} · publicar: deveria ser em nome próprio`);
     }
   }
+
+  // Modo de leitura informado ao site: equipe lê sem participar (só leitura) e sabe quem é o cliente.
+  for (const [role, mode] of [['OWNER', 'team'], ['MANAGER', 'team'], ['BROKER', 'participant'], ['CLIENT', 'participant']] as const) {
+    const d = await call('GET', `/conversations/${conv}`, roles[role].h);
+    if (d.body?.viewerMode !== mode) mismatches.push(`${role} · modo de leitura: esperado ${mode}, veio ${d.body?.viewerMode}`);
+    if (d.body?.customerId !== roles.CLIENT.id) mismatches.push(`${role} · customerId incorreto`);
+  }
+  const teamView = await call('GET', `/conversations/${conv}`, roles.MANAGER.h);
+  if (teamView.body?.availableCommands?.length || teamView.body?.canBlock) mismatches.push('MANAGER · equipe não deveria ter comandos de chat nem bloquear');
+  expect('ASSISTANT', 'abrir detalhes da conversa', false, (await call('GET', `/conversations/${conv}`, roles.ASSISTANT.h)).status);
+  expect('OTHER_BROKER', 'abrir detalhes da conversa', false, (await call('GET', `/conversations/${conv}`, roles.OTHER_BROKER.h)).status);
 
   // Denunciar: cada papel numa conversa nova (denúncia muda o estado da conversa).
   let n = 0;

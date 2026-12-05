@@ -197,18 +197,27 @@ export async function getMessages(request: FastifyRequest, reply: FastifyReply) 
     // Busca a conversa para verificar as permissões antes de ler as mensagens
     const conversation = await prisma.conversation.findUnique({
       where: { id: conversationId },
-      include: { participants: true }
+      include: {
+        participants: { select: { id: true } },
+        property: { select: { id: true, ownerId: true, organizationId: true } },
+      },
     });
 
-    // Participantes leem; a administração lê só casos de moderação (conversa denunciada) e cada
-    // abertura fica na auditoria — ver lib/chat-reports.ts.
+    // Participantes leem. A equipe que responde pelo atendimento (dono/administrador/gerente da
+    // imobiliária — os mesmos que já podiam encerrar e denunciar) lê em modo só leitura. A
+    // administração da plataforma lê só casos de moderação (conversa denunciada), com auditoria
+    // — ver lib/chat-reports.ts.
     if (!conversation) return reply.status(403).send({ message: 'Access denied' });
     const participantIds = conversation.participants.map(p => p.id);
     if (!participantIds.includes(userId)) {
-      if (userRole !== 'ADMIN' || !(await adminMayAccessConversation(userId, conversationId, participantIds))) {
+      if (userRole === 'ADMIN') {
+        if (!(await adminMayAccessConversation(userId, conversationId, participantIds))) {
+          return reply.status(403).send({ message: 'Access denied' });
+        }
+        await logModerationAccess(userId, conversationId);
+      } else if (!(await canManageListingConversation(userId, conversation.property, participantIds))) {
         return reply.status(403).send({ message: 'Access denied' });
       }
-      await logModerationAccess(userId, conversationId);
     }
 
     const messages = await prisma.message.findMany({
@@ -257,14 +266,10 @@ export async function getConversation(request: FastifyRequest, reply: FastifyRep
       }
     });
 
-    // Semelhante ao getMessages, valida permissão de leitura de metadados da conversa
+    // Mesma regra do getMessages: participante; equipe que responde pelo atendimento (só leitura);
+    // administração só em caso de moderação.
     const isAdmin = userRole === 'ADMIN';
     if (!conversation) return reply.status(403).send({ message: 'Access denied' });
-    if (!conversation.participants.some(p => p.id === userId)) {
-      if (!isAdmin || !(await adminMayAccessConversation(userId, conversationId, conversation.participants.map(p => p.id)))) {
-        return reply.status(403).send({ message: 'Access denied' });
-      }
-    }
 
     // Quem pode aprovar/recusar reserva ou proposta nesta conversa (ver canManageListingConversation
     // em lib/leads.ts) — o front não consegue derivar isso sozinho a partir de `ownerId` porque
@@ -275,6 +280,21 @@ export async function getConversation(request: FastifyRequest, reply: FastifyRep
       conversation.property,
       conversation.participants.map((p) => p.id)
     );
+
+    let viewerMode: 'participant' | 'team' | 'moderation' = 'participant';
+    if (!conversation.participants.some(p => p.id === userId)) {
+      if (isAdmin && (await adminMayAccessConversation(userId, conversationId, conversation.participants.map(p => p.id)))) {
+        viewerMode = 'moderation';
+      } else if (!isAdmin && canManage) {
+        viewerMode = 'team';
+      } else {
+        return reply.status(403).send({ message: 'Access denied' });
+      }
+    }
+    // Lado do cliente na conversa (para a equipe alinhar as mensagens como no WhatsApp).
+    const customerId = conversation.leadId
+      ? (await prisma.lead.findUnique({ where: { id: conversation.leadId }, select: { userId: true } }))?.userId ?? null
+      : null;
 
     // Comandos de "/" que fazem sentido oferecer agora (ver computeAvailableCommands) — o menu de
     // autocomplete do front usa isso pra saber o que listar, sem duplicar a regra de quando cada
@@ -312,6 +332,8 @@ export async function getConversation(request: FastifyRequest, reply: FastifyRep
       ...conversation,
       isReported: isAdmin ? conversation.isReported : reportedByMe,
       reportedByMe,
+      viewerMode,
+      customerId,
       canReport,
       canManage,
       canClose,
