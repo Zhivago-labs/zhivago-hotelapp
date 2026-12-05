@@ -4,6 +4,7 @@ import { prisma } from './prisma.js';
 import { catalogListing } from './catalog-listing.js';
 import { overlappingStay } from './bookings.js';
 import { listingStates } from './listing-states.js';
+import { priceUnitOf } from './api-contract.js';
 
 /**
  * Busca do catálogo no PostgreSQL (P1 · Busca por modalidade). Antes o catálogo inteiro ia ao
@@ -22,7 +23,6 @@ import { listingStates } from './listing-states.js';
 
 export const MODALITIES = { venda: 'SALE', aluguel: 'MONTHLY_RENT', temporada: 'DAILY_RENT' } as const;
 export type Modality = keyof typeof MODALITIES;
-const PRICE_UNIT: Record<string, 'total' | 'mês' | 'noite'> = { SALE: 'total', MONTHLY_RENT: 'mês', DAILY_RENT: 'noite' };
 export const SORTS = ['relevance', 'newest', 'price_asc', 'price_desc'] as const;
 export const DEFAULT_PAGE_SIZE = 24;
 const MAX_PAGE_SIZE = 48;
@@ -229,7 +229,7 @@ async function matchText(q: string): Promise<string[]> {
 
 /** Cartão do catálogo: endereço reduzido à região, unidade do preço e, com datas, total da estadia. */
 export function catalogCard(row: CardRow, stay?: SearchParams['stay']) {
-  const card = { ...catalogListing({ ...row, cep: null, logradouro: null, numero: null, complemento: null }), priceUnit: PRICE_UNIT[row.operationType] ?? 'total', states: listingStates(row) };
+  const card = { ...catalogListing({ ...row, cep: null, logradouro: null, numero: null, complemento: null }), priceUnit: priceUnitOf(row.operationType), states: listingStates(row) };
   if (stay && row.operationType === 'DAILY_RENT') {
     const subtotal = row.price * stay.nights;
     const cleaningFee = row.cleaningFee ?? 0;
@@ -253,7 +253,7 @@ export async function searchCatalog(p: SearchParams) {
     pageSize: p.pageSize,
     totalPages,
     modality: p.modality ?? null,
-    priceUnit: p.modality ? PRICE_UNIT[MODALITIES[p.modality]] : null,
+    priceUnit: p.modality ? priceUnitOf(MODALITIES[p.modality]) : null,
     stay: p.stay ? { nights: p.stay.nights, checkIn: p.stay.start.toISOString().slice(0, 10), checkOut: p.stay.end.toISOString().slice(0, 10) } : null,
     ignored: p.ignored,
   };

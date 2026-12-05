@@ -35,8 +35,12 @@ export async function getWorkspace(request: FastifyRequest, reply: FastifyReply)
   const overdueCut = new Date(Date.now() - SLA_OVERDUE_HOURS * 3_600_000);
   const leadCard = { id: true, status: true, createdAt: true, user: { select: { name: true } }, listing: { select: { name: true } } } as const;
 
-  const [listings, visits, seasonCount, upcomingBookings, newNoResponse, newNoResponseCount, unassigned, unassignedCount, overdue, overdueCount, tasks, visitsToday] = await Promise.all([
-    prisma.listing.findMany({ where: listingScope, select: { id: true, name: true, status: true, viewCount: true, _count: { select: { leads: true } } }, orderBy: { viewCount: 'desc' } }),
+  const listingCard = { id: true, name: true, status: true, viewCount: true, _count: { select: { leads: true } } } as const;
+  const [published, topListings, topContactListings, visits, seasonCount, upcomingBookings, newNoResponse, newNoResponseCount, unassigned, unassignedCount, overdue, overdueCount, tasks, visitsToday] = await Promise.all([
+    // Contagem e rankings no banco (antes: todos os imóveis da imobiliária vinham para a memória).
+    prisma.listing.count({ where: { ...listingScope, status: 'APPROVED' } }),
+    prisma.listing.findMany({ where: listingScope, select: listingCard, orderBy: [{ viewCount: 'desc' }, { id: 'asc' }], take: 5 }),
+    prisma.listing.findMany({ where: listingScope, select: listingCard, orderBy: [{ leads: { _count: 'desc' } }, { id: 'asc' }], take: 5 }),
     prisma.visit.findMany({ where: { lead: scope, scheduledAt: { gte: new Date() }, status: { in: ['SCHEDULED', 'CONFIRMED'] } }, include: { lead: { select: { id: true, user: { select: { name: true } }, listing: { select: { name: true } } } } }, orderBy: { scheduledAt: 'asc' }, take: 8 }),
     prisma.listing.count({ where: { organizationId: member.organizationId, operationType: 'DAILY_RENT' } }),
     prisma.booking.findMany({
@@ -86,8 +90,7 @@ export async function getWorkspace(request: FastifyRequest, reply: FastifyReply)
     newLeads: attendance.opportunities, uniqueContacts: new Set(cohort.opportunities.map((lead) => lead.userId)).size,
     pendingCount, contactedRate: attendance.opportunities ? attendance.responded / attendance.opportunities : null,
     attendance,
-    published: listings.filter((item) => item.status === 'APPROVED').length,
-    topListings: listings.slice(0, 5), topContactListings: [...listings].sort((a, b) => b._count.leads - a._count.leads).slice(0, 5),
+    published, topListings, topContactListings,
     pending, visits, trend, upcomingBookings, hasSeason: seasonCount > 0,
     blocks: {
       newNoResponse: { count: newNoResponseCount, items: newNoResponse },
@@ -127,39 +130,24 @@ export async function getWorkspaceContacts(request: FastifyRequest, reply: Fasti
   const scope = workspaceLeadScope(member);
   // `baseTotal` = oportunidades autorizadas sem nenhum filtro: diferencia "base vazia" de
   // "nenhum resultado para o recorte" sem depender de quais parâmetros a tela mandou.
-  const [opportunityTotal, peopleGroups, baseTotal] = await Promise.all([
+  // Totais: o de pessoas só precisa dos ids distintos (sem agregados); a página de pessoas vem
+  // agregada, ordenada e cortada no banco (ver mais abaixo).
+  const [opportunityTotal, peopleIds, baseTotal] = await Promise.all([
     prisma.lead.count({ where }),
-    prisma.lead.groupBy({ by: ['userId'], where, _max: { lastActivityAt: true }, _min: { createdAt: true }, _count: { _all: true } }),
+    prisma.lead.groupBy({ by: ['userId'], where }),
     prisma.lead.count({ where: scope }),
   ]);
-  const peopleTotal = peopleGroups.length;
+  const peopleTotal = peopleIds.length;
 
   if (view === 'opportunities') {
     let rows;
     if (sort === 'nextAction' || sort === 'waiting') {
-      // Ordenações derivadas: calcula a chave para todas as oportunidades do filtro e pagina por ID.
-      const keys = await prisma.lead.findMany({
-        where,
-        select: {
-          id: true, createdAt: true, queuedAt: true,
-          assignments: { where: { unassignedAt: null }, select: { assignedAt: true, firstContactAt: true } },
-          tasks: { where: { completedAt: null, dueAt: { not: null } }, orderBy: { dueAt: 'asc' }, take: 1, select: { dueAt: true } },
-          visits: { where: { scheduledAt: { gte: new Date() }, status: { in: ['SCHEDULED', 'CONFIRMED'] } }, orderBy: { scheduledAt: 'asc' }, take: 1, select: { scheduledAt: true } },
-        },
-      });
-      const keyOf = (k: (typeof keys)[number]) => {
-        if (sort === 'nextAction') {
-          const times = [k.tasks[0]?.dueAt?.getTime(), k.visits[0]?.scheduledAt.getTime()].filter((t): t is number => t !== undefined);
-          return times.length ? Math.min(...times) : Number.POSITIVE_INFINITY;
-        }
-        const a = k.assignments[0];
-        if (a?.firstContactAt) return Number.POSITIVE_INFINITY; // já respondida vai para o fim
-        return (a?.assignedAt ?? k.queuedAt ?? k.createdAt).getTime(); // esperando há mais tempo primeiro
-      };
-      const ordered = keys.map((k) => ({ id: k.id, key: keyOf(k) })).sort((a, b) => a.key - b.key || a.id.localeCompare(b.id));
-      const pageIds = ordered.slice(skip, skip + CONTACTS_PAGE).map((k) => k.id);
+      // Ordenações derivadas calculadas no banco: só os ids do filtro saem do Prisma; a chave
+      // (próximo compromisso / há quanto tempo espera), a ordem e o corte da página ficam no SQL.
+      const pageIds = await derivedSortPage(where, sort, skip, CONTACTS_PAGE);
       const fetched = await prisma.lead.findMany({ where: { id: { in: pageIds } }, select });
-      rows = pageIds.map((id) => fetched.find((row) => row.id === id)!).filter(Boolean);
+      const byId = new Map(fetched.map((row) => [row.id, row]));
+      rows = pageIds.flatMap((id) => byId.get(id) ?? []);
     } else {
       const orderBy: Prisma.LeadOrderByWithRelationInput[] =
         sort === 'name' ? [{ user: { name: 'asc' } }, { id: 'asc' }]
@@ -170,22 +158,25 @@ export async function getWorkspaceContacts(request: FastifyRequest, reply: Fasti
     return reply.send({ view, sort, page, limit: CONTACTS_PAGE, peopleTotal, opportunityTotal, baseTotal, total: opportunityTotal, items: rows.map(toOpportunity) });
   }
 
-  // Visão Pessoas: ordena os grupos por cliente e pagina.
+  // Visão Pessoas: agrupa por cliente, ordena e pagina no banco (desempate por id = página estável).
   let pageUserIds: string[];
   if (sort === 'name') {
     const users = await prisma.user.findMany({
-      where: { id: { in: peopleGroups.map((g) => g.userId) } },
+      where: { id: { in: peopleIds.map((g) => g.userId) } },
       select: { id: true }, orderBy: [{ name: 'asc' }, { id: 'asc' }], skip, take: CONTACTS_PAGE,
     });
     pageUserIds = users.map((u) => u.id);
   } else {
-    const ordered = [...peopleGroups].sort((a, b) => {
-      const ka = sort === 'created' ? a._min.createdAt!.getTime() : a._max.lastActivityAt!.getTime();
-      const kb = sort === 'created' ? b._min.createdAt!.getTime() : b._max.lastActivityAt!.getTime();
-      return kb - ka || a.userId.localeCompare(b.userId);
+    const page = await prisma.lead.groupBy({
+      by: ['userId'], where,
+      orderBy: [sort === 'created' ? { _min: { createdAt: 'desc' } } : { _max: { lastActivityAt: 'desc' } }, { userId: 'asc' }],
+      skip, take: CONTACTS_PAGE,
     });
-    pageUserIds = ordered.slice(skip, skip + CONTACTS_PAGE).map((g) => g.userId);
+    pageUserIds = page.map((g) => g.userId);
   }
+  const peopleGroups = pageUserIds.length
+    ? await prisma.lead.groupBy({ by: ['userId'], where: { AND: [where, { userId: { in: pageUserIds } }] }, _max: { lastActivityAt: true }, _min: { createdAt: true }, _count: { _all: true } })
+    : [];
 
   // Resumo por pessoa (imóvel principal, "+N", abertas) sempre sobre o ESCOPO do papel — nunca
   // sobre todas as oportunidades da pessoa na imobiliária.
@@ -217,6 +208,45 @@ export async function getWorkspaceContacts(request: FastifyRequest, reply: Fasti
     }];
   });
   return reply.send({ view, sort, page, limit: CONTACTS_PAGE, peopleTotal, opportunityTotal, baseTotal, total: peopleTotal, items });
+}
+
+/**
+ * Página de oportunidades nas ordenações derivadas, calculada no PostgreSQL.
+ * - `waiting`: sem primeiro contato primeiro, esperando há mais tempo (atribuição → fila → entrada);
+ *   já respondidas vão para o fim.
+ * - `nextAction`: próximo compromisso (tarefa aberta com prazo ou visita futura); sem nenhum, no fim.
+ * Desempate por id: a mesma consulta devolve sempre a mesma página.
+ */
+async function derivedSortPage(where: Prisma.LeadWhereInput, sort: 'waiting' | 'nextAction', skip: number, take: number): Promise<string[]> {
+  const ids = (await prisma.lead.findMany({ where, select: { id: true } })).map((l) => l.id);
+  if (ids.length === 0) return [];
+  // Agregação de uma vez (GROUP BY / DISTINCT ON sobre o recorte), não uma subconsulta por linha.
+  const rows = sort === 'waiting'
+    ? await prisma.$queryRaw<{ id: string }[]>`
+        WITH ids AS (SELECT unnest(${ids}::text[]) AS id),
+        a AS (
+          SELECT DISTINCT ON (a."leadId") a."leadId", a."assignedAt", a."firstContactAt"
+          FROM "LeadAssignment" a JOIN ids ON ids.id = a."leadId"
+          WHERE a."unassignedAt" IS NULL
+          ORDER BY a."leadId", a."assignedAt" DESC
+        )
+        SELECT l.id FROM "Lead" l JOIN ids ON ids.id = l.id LEFT JOIN a ON a."leadId" = l.id
+        ORDER BY (a."firstContactAt" IS NOT NULL), COALESCE(a."assignedAt", l."queuedAt", l."createdAt") ASC, l.id ASC
+        OFFSET ${skip} LIMIT ${take}`
+    : await prisma.$queryRaw<{ id: string }[]>`
+        WITH ids AS (SELECT unnest(${ids}::text[]) AS id),
+        t AS (
+          SELECT t."leadId", MIN(t."dueAt") AS due FROM "LeadTask" t JOIN ids ON ids.id = t."leadId"
+          WHERE t."completedAt" IS NULL AND t."dueAt" IS NOT NULL GROUP BY t."leadId"
+        ),
+        v AS (
+          SELECT v."leadId", MIN(v."scheduledAt") AS at FROM "Visit" v JOIN ids ON ids.id = v."leadId"
+          WHERE v."scheduledAt" >= now() AND v.status IN ('SCHEDULED', 'CONFIRMED') GROUP BY v."leadId"
+        )
+        SELECT ids.id FROM ids LEFT JOIN t ON t."leadId" = ids.id LEFT JOIN v ON v."leadId" = ids.id
+        ORDER BY LEAST(t.due, v.at) ASC NULLS LAST, ids.id ASC
+        OFFSET ${skip} LIMIT ${take}`;
+  return rows.map((r) => r.id);
 }
 
 /** Ficha do contato: todas as oportunidades autorizadas da pessoa. Sem nenhuma visível → 404. */

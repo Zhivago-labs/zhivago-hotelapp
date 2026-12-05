@@ -1,5 +1,4 @@
 import type { Prisma } from '@prisma/client';
-import { Prisma as P } from '@prisma/client';
 import { prisma } from './prisma.js';
 import { percentile } from './leads.js';
 
@@ -122,7 +121,7 @@ export async function loadAttendanceMetrics(scope: Prisma.LeadWhereInput, since:
         FROM "Message" m
         JOIN "Conversation" c ON c."id" = m."conversationId"
         JOIN "Lead" l ON l."id" = c."leadId"
-        WHERE c."leadId" IN (${P.join(ids)}) AND m."senderId" = l."userId"
+        WHERE c."leadId" = ANY(${ids}::text[]) AND m."senderId" = l."userId"
         GROUP BY c."leadId"`
     : [];
   const messageAt = new Map(firstMessages.map((r) => [r.leadId, r.at]));

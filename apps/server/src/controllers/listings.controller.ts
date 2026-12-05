@@ -14,6 +14,7 @@ import { logOrgAudit } from '../lib/organizations.js';
 import { archiveOrDeleteListing } from '../lib/listing-archive.js';
 import { legacyModalityFields, resolveModality } from '../lib/listing-modality.js';
 import { listingStates } from '../lib/listing-states.js';
+import { priceUnitOf } from '../lib/api-contract.js';
 import { parseSearchParams, searchCatalog, catalogByIds, catalogRegions, catalogHome } from '../lib/catalog-search.js';
 import { getMembership } from '../lib/organizations.js';
 
@@ -131,7 +132,9 @@ export async function getListings(
         images: { orderBy: { order: 'asc' } },
       },
     });
-    return reply.send(listings.map(catalogListing));
+    // Mesmos campos derivados do catálogo novo (unidade do preço e estados) — o app recebe a
+    // mesma leitura que o site (contrato em lib/api-contract.ts).
+    return reply.send(listings.map((listing) => ({ ...catalogListing(listing), priceUnit: priceUnitOf(listing.operationType), states: listingStates(listing) })));
   } catch {
     return reply.status(500).send({ error: 'Erro ao buscar imóveis.' });
   }
@@ -251,7 +254,7 @@ export async function getListingById(
         ? listing
         : { ...listing, owner: { ...listing.owner, email: null } };
     // Publicação, disponibilidade e verificação do anunciante, cada uma com seu próprio campo.
-    const sanitized = { ...visible, states: listingStates(listing) };
+    const sanitized = { ...visible, priceUnit: priceUnitOf(listing.operationType), states: listingStates(listing) };
 
     // Piso sigiloso de negociação: omitido por padrão (lib/prisma.ts); só o próprio anunciante o
     // recebe, pra preencher a edição do anúncio.

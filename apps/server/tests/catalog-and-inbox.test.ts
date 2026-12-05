@@ -23,7 +23,7 @@ persistence.organizationMember = { findFirst: async () => member };
 
 test('the agency inbox and the global classifier use the same membership, assignment and customer constraints', async () => {
   const conversation = (id: string, customer: string, agency: string | null) => ({
-    id, property: { organizationId: agency, images: [] }, lead: { userId: customer },
+    id, updatedAt: new Date('2026-01-01'), property: { organizationId: agency, images: [] }, lead: { userId: customer },
     participants: [{ id: 'viewer' }], _count: { messages: 1 },
   });
   const items = [conversation('work', 'client', 'agency'), conversation('buying', 'viewer', 'agency'),

@@ -85,16 +85,22 @@ const prisma = {
     findMany: async ({ where }: any) => leads.filter((l) => matches(l, where))
       .sort((a, b) => b.lastActivityAt.getTime() - a.lastActivityAt.getTime() || a.id.localeCompare(b.id))
       .map((l) => shape(l, viewer)),
-    groupBy: async ({ by, where }: any) => {
+    groupBy: async ({ by, where, orderBy, skip, take }: any) => {
       assert.deepEqual(by, ['userId']);
       const groups = new Map<string, Lead[]>();
       for (const l of leads.filter((x) => matches(x, where))) groups.set(l.userId, [...(groups.get(l.userId) ?? []), l]);
-      return [...groups].map(([userId, rows]) => ({
+      const rows = [...groups].map(([userId, rows]) => ({
         userId,
         _max: { lastActivityAt: new Date(Math.max(...rows.map((r) => r.lastActivityAt.getTime()))) },
         _min: { createdAt: new Date(Math.min(...rows.map((r) => r.createdAt.getTime()))) },
         _count: { _all: rows.length },
       }));
+      // Ordenação/corte como o banco faz (agregado desc, desempate por userId).
+      if (orderBy) {
+        const key = (g: (typeof rows)[number]) => (orderBy[0]._min ? g._min.createdAt : g._max.lastActivityAt).getTime();
+        rows.sort((a, b) => key(b) - key(a) || (a.userId < b.userId ? -1 : a.userId > b.userId ? 1 : 0));
+      }
+      return rows.slice(skip ?? 0, take === undefined ? undefined : (skip ?? 0) + take);
     },
   },
 };

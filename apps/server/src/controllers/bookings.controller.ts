@@ -89,9 +89,12 @@ async function isLeadCreationRace(error: unknown, userId: string, clientRequestI
 
 // ─── CRIAR RESERVA ───────────────────────────────────────────────────────────────────────────
 
+// Contrato (lib/api-contract.ts): só o dia conta. Aceita "AAAA-MM-DD" (site, busca) e a data com
+// hora em ISO que o app sempre mandou — a hora é descartada.
+const stayDate = z.union([z.iso.date(), z.iso.datetime({ offset: true })], { error: 'Data inválida. Use AAAA-MM-DD.' });
 const createSchema = z.object({
-  startDate: z.string().datetime(),
-  endDate: z.string().datetime(),
+  startDate: stayDate,
+  endDate: stayDate,
   estimatedTotal: z.number().finite().nonnegative().optional(),
   guests: z.number().int().min(1).max(100).optional(),
   // Chave de idempotência do cliente (também aceita no header Idempotency-Key).

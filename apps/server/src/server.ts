@@ -17,6 +17,7 @@ import { notificationsRoutes } from './routes/notifications.routes.js';
 import { offersRoutes } from './routes/offers.routes.js';
 import { organizationsRoutes } from './routes/organizations.routes.js';
 import { leadsRoutes } from './routes/leads.routes.js';
+import { registerContract } from './routes/contract.routes.js';
 import { Server as SocketIOServer } from 'socket.io';
 import { setupSocket } from './socket.js';
 import { startOutboxProcessor } from './lib/outbox.js';
@@ -86,6 +87,8 @@ app.register(notificationsRoutes);
 app.register(offersRoutes);
 app.register(organizationsRoutes);
 app.register(leadsRoutes);
+// Versão do contrato com os clientes em toda resposta + GET /contract (lib/api-contract.ts).
+registerContract(app);
 
 // Rota de health check
 app.get('/hello', async () => ({ message: 'API do Zhivago está online! 🚀' }));

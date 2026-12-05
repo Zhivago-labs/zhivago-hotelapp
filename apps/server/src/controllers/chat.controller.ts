@@ -1,4 +1,5 @@
 import type { FastifyRequest, FastifyReply } from 'fastify';
+import type { Prisma } from '@prisma/client';
 import { prisma } from '../lib/prisma.js';
 import { validationIssues } from '../lib/validation.js';
 import { workspaceMembership, workspaceConversationScope } from '../lib/workspace.js';
@@ -81,6 +82,9 @@ async function computeAvailableCommands(
   return commands;
 }
 
+/** Atendimentos da equipe (só leitura) listados para o gestor: os mais recentes. */
+const TEAM_LIST_LIMIT = 300;
+
 export async function getConversations(request: FastifyRequest, reply: FastifyReply) {
   const userId = (request.user as { id: string }).id;
   const userRole = (request.user as any).role;
@@ -117,50 +121,59 @@ export async function getConversations(request: FastifyRequest, reply: FastifyRe
     // Abrem em modo só leitura (ver `viewerMode: 'team'` em getConversation). Admin da plataforma
     // fica de fora: para ele a conversa alheia é moderação, não equipe.
     const seesTeam = userRole !== 'ADMIN' && !!member && (LEAD_MANAGE_ROLES as readonly string[]).includes(member.role);
-    if (seesTeam) {
-      delete whereClause.participants;
-      whereClause.OR = [
-        { participants: { some: { id: userId } } },
-        { property: { organizationId: member!.organizationId, ownerId: null },
-          lead: { organizationId: member!.organizationId, userId: { not: userId } } },
-      ];
-    }
-    const conversations = await prisma.conversation.findMany({
-      where: whereClause,
-      include: {
-        lead: { select: { id: true, userId: true, status: true,
-          // Corretor responsável agora — mostrado ao gestor nos atendimentos da equipe.
-          assignments: { where: { unassignedAt: null }, take: 1,
-            select: { broker: { select: { user: { select: { name: true } } } } } } } },
-        property: {
-          select: {
-            id: true,
-            name: true,
-            price: true,
-            organizationId: true,
-            images: { take: 1, orderBy: { order: 'asc' }, select: { url: true } },
-          },
+    const include = {
+      lead: { select: { id: true, userId: true, status: true,
+        // Corretor responsável agora — mostrado ao gestor nos atendimentos da equipe.
+        assignments: { where: { unassignedAt: null }, take: 1,
+          select: { broker: { select: { user: { select: { name: true } } } } } } } },
+      property: {
+        select: {
+          id: true,
+          name: true,
+          price: true,
+          organizationId: true,
+          images: { take: 1, orderBy: { order: 'asc' }, select: { url: true } },
         },
-        participants: {
-          select: { id: true, name: true, avatar: true }
-        },
-        messages: {
-          orderBy: { createdAt: 'desc' },
-          take: 1
-        },
-        _count: {
-          select: {
-            messages: {
-              where: {
-                isRead: false,
-                senderId: { not: userId }
-              }
+      },
+      participants: {
+        select: { id: true, name: true, avatar: true }
+      },
+      messages: {
+        orderBy: { createdAt: 'desc' },
+        take: 1
+      },
+      _count: {
+        select: {
+          messages: {
+            where: {
+              isRead: false,
+              senderId: { not: userId }
             }
           }
         }
-      },
-      orderBy: { updatedAt: 'desc' }
-    });
+      }
+    } satisfies Prisma.ConversationInclude;
+    const orderBy = [{ updatedAt: 'desc' }, { id: 'desc' }] satisfies Prisma.ConversationOrderByWithRelationInput[];
+    // As próprias conversas vêm sempre inteiras. Os atendimentos da equipe (só leitura para o
+    // gestor) crescem com o tamanho da imobiliária: a lista traz os TEAM_LIST_LIMIT mais recentes
+    // — os mais antigos seguem abertos pela ficha do contato (Contatos).
+    const [own, team] = await Promise.all([
+      prisma.conversation.findMany({ where: whereClause, include, orderBy }),
+      seesTeam
+        ? prisma.conversation.findMany({
+            where: {
+              participants: { none: { id: userId } },
+              property: { organizationId: member!.organizationId, ownerId: null },
+              lead: { organizationId: member!.organizationId, userId: { not: userId } },
+            },
+            include, orderBy, take: TEAM_LIST_LIMIT,
+          })
+        : Promise.resolve([]),
+    ]);
+    // As duas listas já vêm ordenadas do banco; só intercala quando há atendimentos da equipe.
+    const conversations = team.length
+      ? [...own, ...team].sort((a, b) => b.updatedAt.getTime() - a.updatedAt.getTime() || (a.id < b.id ? 1 : -1))
+      : own;
 
     // Moderação: quantas denúncias (abertas e no total) cada conversa tem — só para admin.
     const reportCounts = new Map<string, { open: number; total: number }>();
@@ -213,6 +226,11 @@ export async function getConversations(request: FastifyRequest, reply: FastifyRe
   }
 }
 
+const messagePageQuery = z.object({
+  limit: z.coerce.number().int().min(1).max(200).optional(),
+  before: z.string().min(1).max(64).optional(),
+});
+
 export async function getMessages(request: FastifyRequest, reply: FastifyReply) {
   const userId = (request.user as { id: string }).id;
   const userRole = (request.user as any).role;
@@ -245,17 +263,33 @@ export async function getMessages(request: FastifyRequest, reply: FastifyReply) 
       }
     }
 
-    const messages = await prisma.message.findMany({
-      where: { conversationId },
-      orderBy: { createdAt: 'asc' },
-      include: {
-        sender: {
-          select: { id: true, name: true, avatar: true }
-        }
-      }
+    const sender = { select: { id: true, name: true, avatar: true } };
+    const page = messagePageQuery.safeParse(request.query);
+    if (!page.success) return reply.status(400).send({ error: 'Parâmetros de paginação inválidos.' });
+    // Sem `limit`: histórico inteiro, como o app sempre recebeu (array).
+    if (page.data.limit === undefined) {
+      const messages = await prisma.message.findMany({ where: { conversationId }, orderBy: [{ createdAt: 'asc' }, { id: 'asc' }], include: { sender } });
+      return reply.send(messages);
+    }
+    // Com `limit` (site): as N mais recentes, ou as N anteriores a `before`, em ordem de envio.
+    // Cursor por (createdAt, id) — estável mesmo com mensagens no mesmo milissegundo e com
+    // mensagens novas chegando enquanto a pessoa lê o histórico.
+    const { limit, before } = page.data;
+    let olderThan: Prisma.MessageWhereInput = {};
+    if (before) {
+      const anchor = await prisma.message.findFirst({ where: { id: before, conversationId }, select: { id: true, createdAt: true } });
+      if (!anchor) return reply.status(400).send({ error: 'Mensagem de referência não encontrada nesta conversa.' });
+      olderThan = { OR: [{ createdAt: { lt: anchor.createdAt } }, { createdAt: anchor.createdAt, id: { lt: anchor.id } }] };
+    }
+    const rows = await prisma.message.findMany({
+      where: { conversationId, ...olderThan },
+      orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+      take: limit + 1,
+      include: { sender },
     });
-
-    return reply.send(messages);
+    const hasMore = rows.length > limit;
+    const messages = rows.slice(0, limit).reverse();
+    return reply.send({ messages, hasMore, nextBefore: hasMore ? messages[0]!.id : null });
   } catch (error) {
     console.error(error);
     return reply.status(500).send({ message: 'Internal server error' });

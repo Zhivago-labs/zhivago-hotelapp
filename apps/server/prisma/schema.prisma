@@ -354,7 +354,7 @@ model Message {
   isRead         Boolean      @default(false)
   createdAt      DateTime     @default(now())
 
-  @@index([conversationId])
+  @@index([conversationId, createdAt]) // histórico do chat em páginas (cursor por data)
   @@index([senderId])
 }
 
