@@ -22,6 +22,13 @@ import {
   registerLeadHandler,
   recordChannelIntentHandler,
 } from '../controllers/leads.controller.js';
+import {
+  listExternalContacts,
+  createExternalContact,
+  updateExternalContact,
+  previewExternalContactLink,
+  confirmExternalContactLink,
+} from '../controllers/external-contacts.controller.js';
 
 export async function leadsRoutes(app: FastifyInstance): Promise<void> {
   const manage = { preHandler: [authenticate, requireOrgRole('OWNER', 'ADMIN', 'MANAGER')] };
@@ -58,4 +65,11 @@ export async function leadsRoutes(app: FastifyInstance): Promise<void> {
   app.patch('/visits/:id/status', { preHandler: [authenticate] }, updateVisitStatusHandler);
   app.post('/leads/:id/tasks', { preHandler: [authenticate] }, addTaskHandler);
   app.patch('/tasks/:id', { preHandler: [authenticate] }, updateTaskHandler);
+
+  // Contatos de fora do site: sem conta nem imóvel; vínculo com uma conta em dois passos (procurar → confirmar).
+  app.get('/external-contacts', { preHandler: [authenticate] }, listExternalContacts);
+  app.post('/external-contacts', { preHandler: [authenticate] }, createExternalContact);
+  app.patch('/external-contacts/:id', { preHandler: [authenticate] }, updateExternalContact);
+  app.post('/external-contacts/:id/link-preview', { preHandler: [authenticate] }, previewExternalContactLink);
+  app.post('/external-contacts/:id/link', { preHandler: [authenticate] }, confirmExternalContactLink);
 }

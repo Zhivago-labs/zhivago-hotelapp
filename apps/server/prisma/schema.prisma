@@ -202,6 +202,7 @@ model Listing {
   @@index([buildingId])
   @@index([category])
   @@index([type])
+  externalContacts ExternalContact[]
   @@index([operationType])
 }
 
@@ -427,6 +428,7 @@ model Organization {
   joinRequests OrganizationJoinRequest[]
   listings  Listing[]
   leads     Lead[]
+  externalContacts ExternalContact[]
   buildings OrganizationBuilding[]
   auditLogs OrganizationAuditLog[]
   chatBlocksMade     ChatBlock[] @relation("ChatBlockerOrganization")
@@ -458,6 +460,8 @@ model OrganizationMember {
   leadTasks        LeadTask[]
   assignedTasks    LeadTask[] @relation("LeadTaskAssignee")
   auditLogsAsActor OrganizationAuditLog[]
+  externalContactsResponsible ExternalContact[] @relation("ExternalContactResponsible")
+  externalContactsCreated     ExternalContact[] @relation("ExternalContactCreatedBy")
 
   // Empreendimentos onde este membro é o responsável exclusivo pelos Leads, ou o backup dele
   // (seções 8/9/17 da spec). Um membro pode ser dono/backup de vários empreendimentos.
@@ -582,6 +586,7 @@ model Lead {
   bookings      Booking[]
   negotiations  Negotiation[]
   entries       LeadEntry[]
+  externalContacts ExternalContact[]
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -705,6 +710,51 @@ model LeadTask {
 
   @@index([leadId])
   @@index([memberId])
+}
+
+// Contato registrado pela equipe para quem chegou por fora do site (telefone, WhatsApp, plantão,
+// indicação) e ainda não tem conta nem imóvel definido (P1 · CRM para quem atende fora do site).
+// Depois, "vincular" confere uma conta existente e vira oportunidade (Lead) — com confirmação.
+model ExternalContact {
+  id             String       @id @default(uuid())
+  organizationId String
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  name     String
+  phone    String?
+  email    String?
+  channel  String  // PHONE | WHATSAPP | WALK_IN | REFERRAL | FORM | OTHER
+  interest String? // o que procura, em texto livre (ex.: "2 quartos no Centro até 400 mil")
+  note     String?
+
+  // Imóvel identificado depois (opcional).
+  listingId String?
+  listing   Listing? @relation(fields: [listingId], references: [id], onDelete: SetNull)
+
+  // Próximo passo combinado e quando.
+  nextStep   String?
+  nextStepAt DateTime?
+
+  status String @default("OPEN") // OPEN | LINKED | ARCHIVED
+
+  responsibleId String?
+  responsible   OrganizationMember? @relation("ExternalContactResponsible", fields: [responsibleId], references: [id], onDelete: SetNull)
+  createdById   String?
+  createdBy     OrganizationMember? @relation("ExternalContactCreatedBy", fields: [createdById], references: [id], onDelete: SetNull)
+
+  // Vínculo confirmado com uma conta: a oportunidade criada/reaproveitada.
+  linkedUserId String?
+  linkedLeadId String?
+  linkedLead   Lead?     @relation(fields: [linkedLeadId], references: [id], onDelete: SetNull)
+  linkedAt     DateTime?
+  linkedById   String?
+  archivedAt   DateTime?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([organizationId, status, nextStepAt])
+  @@index([responsibleId])
 }
 
 // ─── LOG DE AÇÕES DO ADMIN (auditoria) ───────────────────────────────────────

@@ -6,6 +6,7 @@ import { validationIssues } from '../lib/validation.js';
 import { getMembership } from '../lib/organizations.js';
 import { workspaceMembership, workspaceLeadScope, WORKSPACE_READ_ALL } from '../lib/workspace.js';
 import { buildLeadWhere, leadFilterSchema } from '../lib/crm-query.js';
+import { findCustomerAccount } from '../lib/customer-lookup.js';
 import {
   transferLead,
   getCurrentAssignment,
@@ -530,20 +531,12 @@ export async function registerLeadHandler(request: FastifyRequest, reply: Fastif
   const listing = await prisma.listing.findUnique({ where: { id: data.listingId }, select: { id: true, organizationId: true } });
   if (!listing || listing.organizationId !== membership.organizationId) return reply.status(404).send({ error: 'Imóvel não encontrado na sua imobiliária.' });
 
-  let customer = data.email ? await prisma.user.findFirst({ where: { email: { equals: data.email, mode: 'insensitive' } }, select: { id: true, name: true } }) : null;
-  if (!customer && data.phone) {
-    const digits = data.phone.replace(/\D/g, '');
-    if (digits.length >= 8) {
-      const rows = await prisma.$queryRaw<{ id: string; name: string }[]>`
-        SELECT "id", "name" FROM "User" WHERE "phone" IS NOT NULL AND regexp_replace("phone", '\\D', '', 'g') = ${digits} LIMIT 2
-      `;
-      if (rows.length === 1) customer = rows[0]!;
-      else if (rows.length > 1) return reply.status(409).send({ error: 'Mais de uma conta usa esse telefone. Informe o e-mail do cliente.' });
-    }
+  const found = await findCustomerAccount(data.email, data.phone);
+  if (!found.ok) {
+    const error = found.status === 404 ? `${found.error} Ou registre em "Fora do site" e vincule depois.` : found.error;
+    return reply.status(found.status).send({ error });
   }
-  if (!customer) {
-    return reply.status(404).send({ error: 'Nenhuma conta encontrada com esse e-mail ou telefone. Peça ao cliente para se cadastrar no Zhivago.' });
-  }
+  const customer = found.customer;
 
   const memberRecord = await prisma.organizationMember.findUnique({ where: { id: membership.id } });
   if (customer.id === memberRecord?.userId) return reply.status(400).send({ error: 'Você não pode registrar a si mesmo como cliente.' });
