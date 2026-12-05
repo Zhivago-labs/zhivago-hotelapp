@@ -3,7 +3,7 @@ import { prisma } from '../lib/prisma.js';
 import { validationIssues } from '../lib/validation.js';
 import { workspaceMembership, workspaceConversationScope } from '../lib/workspace.js';
 import { z } from 'zod';
-import { ensureLead, getCurrentAssignment, canManageListingConversation } from '../lib/leads.js';
+import { ensureLead, getCurrentAssignment, canManageListingConversation, LEAD_MANAGE_ROLES } from '../lib/leads.js';
 import { CHAT_COMMANDS, findActionablePending, findPendingRound, getIO } from '../socket.js';
 import { sendNotification } from '../services/notification.service.js';
 import { findOrCreateCustomerConversation } from '../lib/conversations.js';
@@ -111,10 +111,26 @@ export async function getConversations(request: FastifyRequest, reply: FastifyRe
     const corporateIds = new Set(member ? (await prisma.conversation.findMany({
       where: workspaceConversationScope(member), select: { id: true },
     })).map(c => c.id) : []);
+    // Gestores da imobiliária (dono, administrador, gerente) também veem na lista os atendimentos
+    // da equipe — conversas de clientes com os imóveis da organização, mesmo sem participar delas.
+    // Abrem em modo só leitura (ver `viewerMode: 'team'` em getConversation). Admin da plataforma
+    // fica de fora: para ele a conversa alheia é moderação, não equipe.
+    const seesTeam = userRole !== 'ADMIN' && !!member && (LEAD_MANAGE_ROLES as readonly string[]).includes(member.role);
+    if (seesTeam) {
+      delete whereClause.participants;
+      whereClause.OR = [
+        { participants: { some: { id: userId } } },
+        { property: { organizationId: member!.organizationId, ownerId: null },
+          lead: { organizationId: member!.organizationId, userId: { not: userId } } },
+      ];
+    }
     const conversations = await prisma.conversation.findMany({
       where: whereClause,
       include: {
-        lead: { select: { id: true, userId: true, status: true } },
+        lead: { select: { id: true, userId: true, status: true,
+          // Corretor responsável agora — mostrado ao gestor nos atendimentos da equipe.
+          assignments: { where: { unassignedAt: null }, take: 1,
+            select: { broker: { select: { user: { select: { name: true } } } } } } } },
         property: {
           select: {
             id: true,
@@ -161,17 +177,24 @@ export async function getConversations(request: FastifyRequest, reply: FastifyRe
       }
     }
 
-    const withCoverImage = conversations.map(({ lead, ...conversation }) => ({
+    const withCoverImage = conversations.map(({ lead, ...conversation }) => {
+      const isParticipant = conversation.participants.some(p => p.id === userId);
+      const isTeam = seesTeam && !isParticipant;
+      const isCorporate = corporateIds.has(conversation.id) || isTeam;
+      return {
       ...conversation,
+      // Gestor acompanhando a equipe não "deve" leitura: as não lidas são do corretor.
+      ...(isTeam ? { _count: { messages: 0 }, viewerMode: 'team' as const,
+        responsibleName: lead?.assignments[0]?.broker.user.name ?? null } : {}),
       ...(userRole === 'ADMIN'
         ? { reports: reportCounts.get(conversation.id) ?? { open: conversation.isReported ? 1 : 0, total: conversation.isReported ? 1 : 0 } }
         : {}),
       // Só admin (e quem denunciou, no detalhe) sabe da denúncia — a flag não vai para os demais.
       isReported: userRole === 'ADMIN' ? conversation.isReported : false,
       // Só a equipe com acesso ao lead (conversa corporativa) recebe o vínculo com o CRM.
-      lead: corporateIds.has(conversation.id) && lead ? { id: lead.id, status: lead.status, userId: lead.userId } : null,
-      inboxScope: corporateIds.has(conversation.id) ? 'organization'
-        : conversation.participants.some(p => p.id === userId) && (!conversation.property.organizationId || lead?.userId === userId)
+      lead: isCorporate && lead ? { id: lead.id, status: lead.status, userId: lead.userId } : null,
+      inboxScope: isCorporate ? 'organization'
+        : isParticipant && (!conversation.property.organizationId || lead?.userId === userId)
           ? 'personal' : 'other',
       property: {
         id: conversation.property.id,
@@ -179,7 +202,8 @@ export async function getConversations(request: FastifyRequest, reply: FastifyRe
         price: conversation.property.price,
         image: conversation.property.images[0]?.url ?? null,
       },
-    }));
+      };
+    });
 
     return reply.send(withCoverImage);
   } catch (error) {

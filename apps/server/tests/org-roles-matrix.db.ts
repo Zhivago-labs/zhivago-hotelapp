@@ -133,6 +133,20 @@ try {
   }
   const teamView = await call('GET', `/conversations/${conv}`, roles.MANAGER.h);
   if (teamView.body?.availableCommands?.length || teamView.body?.canBlock) mismatches.push('MANAGER · equipe não deveria ter comandos de chat nem bloquear');
+  // Lista de conversas: gestores veem o atendimento da equipe (marcado, com o corretor responsável
+  // e sem "não lidas"); o corretor e o cliente o veem como participantes; os demais não o veem.
+  const brokerName = (await prisma.user.findUniqueOrThrow({ where: { id: roles.BROKER.id } })).name;
+  for (const role of Object.keys(roles) as (keyof typeof roles)[]) {
+    const list = await call('GET', '/conversations', roles[role].h);
+    const item = (list.body as any[] | undefined)?.find((c) => c.id === conv);
+    const shouldSee = ['OWNER', 'ADMIN', 'MANAGER', 'BROKER', 'CLIENT'].includes(role);
+    if (!!item !== shouldSee) { mismatches.push(`${role} · lista de conversas: ${shouldSee ? 'deveria' : 'não deveria'} mostrar o atendimento`); continue; }
+    if (!item) continue;
+    const team = ['OWNER', 'ADMIN', 'MANAGER'].includes(role);
+    if ((item.viewerMode === 'team') !== team) mismatches.push(`${role} · lista: marca de equipe incorreta`);
+    if (team && (item.responsibleName !== brokerName || item._count?.messages !== 0 || item.inboxScope !== 'organization' || item.lead?.userId !== roles.CLIENT.id))
+      mismatches.push(`${role} · lista: item da equipe sem responsável/cliente ou com não lidas`);
+  }
   expect('ASSISTANT', 'abrir detalhes da conversa', false, (await call('GET', `/conversations/${conv}`, roles.ASSISTANT.h)).status);
   expect('OTHER_BROKER', 'abrir detalhes da conversa', false, (await call('GET', `/conversations/${conv}`, roles.OTHER_BROKER.h)).status);
 
