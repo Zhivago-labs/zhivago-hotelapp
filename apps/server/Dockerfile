@@ -18,8 +18,11 @@ COPY packages/shared packages/shared
 RUN npm run build --workspace=apps/server
 
 # Testes automatizados (unitários, sem banco) antes de gerar a imagem: falhou, a versão atual
-# continua no ar (o atualizar.sh para no build).
-RUN npm test --workspace=apps/server
+# continua no ar (o atualizar.sh para no build). Também falha se NENHUM teste rodar (padrão de
+# arquivos que deixou de casar): o resumo do reporter "spec" precisa mostrar "pass N" com N > 0.
+RUN npm test --workspace=apps/server > /tmp/test.log 2>&1; status=$?; cat /tmp/test.log; \
+    [ "$status" -eq 0 ] && grep -Eq ' pass [1-9][0-9]*$' /tmp/test.log \
+    || { echo 'Testes falharam ou nenhum teste foi executado.'; exit 1; }
 
 # ─── Imagem final ─────────────────────────────────────────────────────────────
 FROM node:24-slim AS runtime

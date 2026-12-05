@@ -2,12 +2,12 @@ import type { FastifyRequest, FastifyReply } from 'fastify';
 import { z } from 'zod';
 import { Prisma } from '@prisma/client';
 import { prisma } from '../lib/prisma.js';
-import { ensureLead, getCurrentAssignment, canManageListingConversation, closeLeadForDealOutcome } from '../lib/leads.js';
+import { ensureLeadTx, getCurrentAssignment, canManageListingConversation, closeLeadForDealOutcome } from '../lib/leads.js';
 import { canManageOrgListing } from './listings.controller.js';
 import { closeNegotiationsForBookingTx } from '../lib/negotiations.js';
 import { formatBookingDate, isRequestExpired, isStayFinished, overlappingStay } from '../lib/bookings.js';
 import { isChatBlocked } from '../lib/chat-blocks.js';
-import { BOOKING_TERMS_VERSION, checkNewBookingRequest, listingAcceptsBookings, priceAdjustmentAllowed } from '../lib/booking-policy.js';
+import { BOOKING_TERMS_VERSION, checkNewBookingRequest, discountProblem, listingAcceptsBookings, priceAdjustmentAllowed } from '../lib/booking-policy.js';
 import { findOrCreateCustomerConversation } from '../lib/conversations.js';
 import { enqueue, kickOutbox, notifyEvents, type OutboxEvent } from '../lib/outbox.js';
 
@@ -65,17 +65,24 @@ async function resolveBookingInChatTx(
 }
 
 /** Quem atende a reserva pelo lado do anúncio: dono (PF) ou responsável atual do Lead (imobiliária). */
-async function resolveListingContact(listing: { ownerId: string | null }, leadId: string | null): Promise<string | null> {
+async function resolveListingContact(db: Tx, listing: { ownerId: string | null }, leadId: string | null): Promise<string | null> {
   if (!leadId) return listing.ownerId;
-  const assignment = await getCurrentAssignment(leadId);
+  const assignment = await getCurrentAssignment(leadId, db);
   if (!assignment) return null;
-  const broker = await prisma.organizationMember.findUnique({ where: { id: assignment.brokerId } });
+  const broker = await db.organizationMember.findUnique({ where: { id: assignment.brokerId } });
   return broker?.userId ?? null;
 }
 
 const SERIALIZATION_RETRIES = 3;
 function isSerializationFailure(error: unknown): boolean {
   return error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2034';
+}
+/** P2002 vindo de outra requisição criando o mesmo lead (repetir reaproveita o lead); não a chave do pedido. */
+async function isLeadCreationRace(error: unknown, userId: string, clientRequestId: string | undefined): Promise<boolean> {
+  if (!(error instanceof Prisma.PrismaClientKnownRequestError) || error.code !== 'P2002') return false;
+  if (!clientRequestId) return true;
+  const previous = await prisma.booking.findUnique({ where: { userId_clientRequestId: { userId, clientRequestId } } });
+  return !previous;
 }
 
 // ─── CRIAR RESERVA ───────────────────────────────────────────────────────────────────────────
@@ -146,24 +153,23 @@ export async function createBooking(request: FastifyRequest, reply: FastifyReply
   if (samePending) return replay(reply, samePending);
 
   try {
-    // Lead (CRM) só para imóvel de imobiliária; idempotente por cliente+anúncio.
-    let leadId: string | null = null;
-    if (listing.organizationId) {
-      const lead = await ensureLead({ userId, listingId, organizationId: listing.organizationId, source: 'BOOKING' });
-      leadId = lead.id;
-    }
-    const contactId = await resolveListingContact(listing, leadId);
-
     let result: { booking: Awaited<ReturnType<typeof prisma.booking.create>>; conversationId: string } | null = null;
     for (let attempt = 1; !result; attempt++) {
       try {
         // Serializable: checagem de sobreposição com confirmadas + criação atômicas. Na mesma
-        // transação: conversa estável, card da solicitação e eventos de publicação.
+        // transação: lead (CRM), conversa estável, card da solicitação e eventos de publicação —
+        // se a reserva não for gravada, nenhum deles fica para trás.
         result = await prisma.$transaction(async (tx) => {
           const overlapping = await tx.booking.count({
             where: { listingId, status: 'CONFIRMED', ...overlappingStay(startDate, endDate) },
           });
           if (overlapping > 0) throw new Error('OVERLAP');
+
+          // Lead só para imóvel de imobiliária; idempotente por cliente+anúncio.
+          const leadId = listing.organizationId
+            ? (await ensureLeadTx(tx, { userId, listingId, organizationId: listing.organizationId, source: 'BOOKING' })).lead.id
+            : null;
+          const contactId = await resolveListingContact(tx, listing, leadId);
 
           const booking = await tx.booking.create({
             data: {
@@ -197,7 +203,8 @@ export async function createBooking(request: FastifyRequest, reply: FastifyReply
           return { booking, conversationId: conversation.id };
         }, { isolationLevel: 'Serializable' });
       } catch (error) {
-        if (isSerializationFailure(error) && attempt < SERIALIZATION_RETRIES) continue;
+        // Conflito transitório, ou corrida na criação do mesmo lead (P2002 que não é a chave do pedido).
+        if (attempt < SERIALIZATION_RETRIES && (isSerializationFailure(error) || (await isLeadCreationRace(error, userId, clientRequestId)))) continue;
         throw error;
       }
     }
@@ -455,7 +462,7 @@ export async function setBookingDiscount(request: FastifyRequest, reply: Fastify
     if (!isOwner && !(await canManageOrgListing(user.id, booking.listing))) {
       return reply.status(403).send({ error: 'Sem permissão.' });
     }
-    const blocked = priceAdjustmentAllowed(booking);
+    const blocked = priceAdjustmentAllowed(booking) ?? discountProblem(booking, parsed.data.discountedPrice);
     if (blocked) return reply.status(blocked.status).send({ error: blocked.error });
 
     const updated = await prisma.$transaction(async (tx) => {

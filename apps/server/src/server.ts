@@ -21,11 +21,15 @@ import { Server as SocketIOServer } from 'socket.io';
 import { setupSocket } from './socket.js';
 import { startOutboxProcessor } from './lib/outbox.js';
 import { JWT_SECRET, ALLOWED_ORIGINS } from './lib/env.js';
+import { rateLimitKey } from './lib/rate-limit-key.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const app = fastify({ logger: { level: 'error' } });
+// trustProxy: 1 — em produção a API só é alcançável pelo Caddy (docker-compose não publica a porta),
+// que repassa o IP do cliente em X-Forwarded-For. Sem isso, `req.ip` era o IP do Caddy e todos os
+// usuários dividiam o mesmo limite de requisições. Localmente (sem proxy) continua o IP do socket.
+const app = fastify({ logger: { level: 'error' }, trustProxy: 1 });
 
 // ─── PLUGINS ──────────────────────────────────────────────────────────────────
 
@@ -46,6 +50,8 @@ await app.register(rateLimit, {
   // Fotos não contam no limite: uma página com vários anúncios + galeria passava fácil de 100
   // requisições/min por IP e o navegador recebia 429 no lugar da imagem.
   allowList: (req) => req.url.startsWith('/uploads/'),
+  // Por usuário logado (token verificado) ou, sem login, por IP real (lib/rate-limit-key.ts).
+  keyGenerator: (req) => rateLimitKey(req, (token) => app.jwt.verify(token)),
 });
 
 app.register(multipart, {

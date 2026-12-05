@@ -70,3 +70,22 @@ export function priceAdjustmentAllowed(booking: { status: string }): PolicyError
   }
   return null;
 }
+
+/**
+ * Desconto pontual: `discountedPrice` é o NOVO total da reserva, então precisa ficar abaixo do total
+ * gravado no pedido (`total`, ou `price` nas reservas antigas). Sem total conhecido, não há como conferir.
+ */
+export function discountProblem(
+  booking: { total: number | null; price: number | null },
+  discountedPrice: number | null
+): PolicyError | null {
+  if (discountedPrice === null) return null;
+  const base = booking.total ?? booking.price;
+  if (base == null || base <= 0) {
+    return { status: 409, error: 'Esta reserva não tem um total registrado; não é possível aplicar desconto.' };
+  }
+  if (discountedPrice >= base) {
+    return { status: 400, error: `O valor com desconto precisa ser menor que o total da reserva (R$ ${base.toFixed(2).replace('.', ',')}).` };
+  }
+  return null;
+}

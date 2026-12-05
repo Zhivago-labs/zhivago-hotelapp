@@ -153,6 +153,34 @@ try {
   listingIds.push(exListing.id);
   assert.deepEqual([exListing.ownerId, exListing.organizationId], [ex.id, null], 'em nome próprio, não da imobiliária antiga');
 
+  // ─── P0.5 (continuidade): lead gravado junto com a reserva ────────────────
+  const broker = await mkUser('corretor');
+  await prisma.user.update({ where: { id: broker.id }, data: { accountType: 'AGENCY' } });
+  await prisma.organizationMember.create({ data: { organizationId: org.id, userId: broker.id, role: 'BROKER', status: 'ACTIVE' } as any });
+  const orgDaily = await mkListing({ category: 'aluguel', billingCycle: 'noite', operationType: 'DAILY_RENT', price: 300, cleaningFee: 0,
+    minimumNights: 1, customMaxGuests: 4, organizationId: org.id, agentId: broker.id });
+  r = await call('POST', `/listings/${orgDaily.id}/bookings`, bia.h, { startDate: `${start}T00:00:00.000Z`, endDate: `${end}T00:00:00.000Z`, guests: 2 });
+  assert.equal(r.status, 201, `reserva em imóvel de imobiliária — ${JSON.stringify(r.body)}`);
+  const leadBia = await prisma.lead.findUniqueOrThrow({ where: { userId_listingId: { userId: bia.id, listingId: orgDaily.id } } });
+  assert.equal(r.body.booking.leadId, leadBia.id, 'reserva nasce ligada ao lead');
+  const convOrg = await prisma.conversation.findUniqueOrThrow({ where: { id: r.body.conversationId }, include: { participants: { select: { id: true } } } });
+  assert.ok(convOrg.participants.some((p) => p.id === broker.id), 'responsável do lead entra na conversa da reserva');
+  const orgBookingId = r.body.booking.id as string;
+
+  await prisma.booking.update({ where: { id: orgBookingId }, data: { status: 'CONFIRMED', confirmedAt: new Date() } });
+  r = await call('POST', `/listings/${orgDaily.id}/bookings`, ana.h, { startDate: `${start}T00:00:00.000Z`, endDate: `${end}T00:00:00.000Z` });
+  assert.equal(r.status, 409, 'período ocupado');
+  assert.equal(await prisma.lead.count({ where: { userId: ana.id, listingId: orgDaily.id } }), 0, 'reserva recusada não deixa lead para trás');
+  await prisma.booking.update({ where: { id: orgBookingId }, data: { status: 'PENDING', confirmedAt: null } });
+
+  // Desconto pontual = novo total, sempre abaixo do total do pedido (900).
+  r = await call('PATCH', `/bookings/${orgBookingId}/discount`, broker.h, { discountedPrice: 500000 });
+  assert.equal(r.status, 400, 'desconto acima do total é recusado');
+  r = await call('PATCH', `/bookings/${orgBookingId}/discount`, broker.h, { discountedPrice: 900 });
+  assert.equal(r.status, 400, 'desconto igual ao total é recusado');
+  r = await call('PATCH', `/bookings/${orgBookingId}/discount`, broker.h, { discountedPrice: 800 });
+  assert.deepEqual([r.status, r.body.discountedPrice], [200, 800]);
+
   // ─── P0.3: remover = arquivar ─────────────────────────────────────────────
   r = await call('DELETE', `/listings/${exListing.id}`, ex.h);
   assert.equal(r.body.deleted, true, 'rascunho sem vínculos é excluído');
@@ -173,7 +201,7 @@ try {
   r = await call('DELETE', `/admin/listings/${sale.id}`, admin.h, { reason: 'Anúncio duplicado' });
   assert.deepEqual([r.status, r.body.deleted], [200, false]);
 
-  console.log('PASS: P0.2 acordo × fechamento (idempotência, um acordo vigente, desfazer com motivo), P0.3 arquivar, P0.4 cancelamento único, P0.5 fila persistida e reenvio, P0.6 perímetro da moderação e publicação por vínculo ativo.');
+  console.log('PASS: P0.2 acordo × fechamento (idempotência, um acordo vigente, desfazer com motivo), P0.3 arquivar, P0.4 cancelamento único, P0.5 fila persistida, reenvio e lead na transação da reserva, desconto abaixo do total, P0.6 perímetro da moderação e publicação por vínculo ativo.');
 } finally {
   await prisma.outboxEvent.deleteMany({ where: { createdAt: { gte: new Date(Date.now() - 10 * 60 * 1000) }, OR: userIds.map((id) => ({ payload: { string_contains: id } })) } }).catch(() => {});
   await prisma.adminActionLog.deleteMany({ where: { adminId: { in: userIds } } });
@@ -181,7 +209,8 @@ try {
   for (const id of listingIds) {
     await prisma.booking.deleteMany({ where: { listingId: id } });
     await prisma.conversation.deleteMany({ where: { propertyId: id } });
-    await prisma.lead.deleteMany({ where: { listingId: id } }).catch(() => {});
+    await prisma.leadAssignment.deleteMany({ where: { lead: { listingId: id } } });
+    await prisma.lead.deleteMany({ where: { listingId: id } });
   }
   await prisma.listing.deleteMany({ where: { id: { in: listingIds } } });
   if (orgId) {

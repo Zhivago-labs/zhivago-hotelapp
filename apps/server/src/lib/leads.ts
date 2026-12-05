@@ -396,43 +396,47 @@ export type EnsureLeadOptions = {
  * Lead existente mantém o responsável atual; se estava encerrado, a entrada vira REENTRY.
  */
 export async function ensureLeadDetailed(opts: EnsureLeadOptions): Promise<{ lead: Lead; created: boolean }> {
+  return withRetry(() => prisma.$transaction((tx) => ensureLeadTx(tx, opts)));
+}
+
+/**
+ * Mesmo que `ensureLeadDetailed`, dentro de uma transação já aberta pelo chamador (ex.: a reserva,
+ * para que lead, reserva e conversa sejam gravados juntos ou nada). Quem chama repete em P2002/P2034.
+ */
+export async function ensureLeadTx(tx: Tx, opts: EnsureLeadOptions): Promise<{ lead: Lead; created: boolean }> {
   const { userId, listingId, organizationId, source = 'CHAT', kind = 'ENTRY', recordEntry = true } = opts;
-  return withRetry(() =>
-    prisma.$transaction(async (tx) => {
-      const existing = await tx.lead.findUnique({ where: { userId_listingId: { userId, listingId } } });
-      if (existing) {
-        if (!recordEntry) return { lead: existing, created: false };
-        await tx.leadEntry.create({
-          data: {
-            leadId: existing.id,
-            source,
-            kind: kind === 'INTENT' ? 'INTENT' : isClosedStatus(existing.status) ? 'REENTRY' : 'ENTRY',
-            previousStatus: existing.status,
-            note: opts.note ?? null,
-            createdById: opts.createdByMemberId ?? null,
-          },
-        });
-        const lead = await tx.lead.update({ where: { id: existing.id }, data: { lastActivityAt: new Date() } });
-        return { lead, created: false };
-      }
+  const existing = await tx.lead.findUnique({ where: { userId_listingId: { userId, listingId } } });
+  if (existing) {
+    if (!recordEntry) return { lead: existing, created: false };
+    await tx.leadEntry.create({
+      data: {
+        leadId: existing.id,
+        source,
+        kind: kind === 'INTENT' ? 'INTENT' : isClosedStatus(existing.status) ? 'REENTRY' : 'ENTRY',
+        previousStatus: existing.status,
+        note: opts.note ?? null,
+        createdById: opts.createdByMemberId ?? null,
+      },
+    });
+    const lead = await tx.lead.update({ where: { id: existing.id }, data: { lastActivityAt: new Date() } });
+    return { lead, created: false };
+  }
 
-      const lead = await tx.lead.create({ data: { userId, listingId, organizationId, source } });
-      await tx.leadEntry.create({
-        data: { leadId: lead.id, source, kind, note: opts.note ?? null, createdById: opts.createdByMemberId ?? null },
-      });
+  const lead = await tx.lead.create({ data: { userId, listingId, organizationId, source } });
+  await tx.leadEntry.create({
+    data: { leadId: lead.id, source, kind, note: opts.note ?? null, createdById: opts.createdByMemberId ?? null },
+  });
 
-      let routed = false;
-      if (opts.preferredMemberId) {
-        const preferred = await tx.organizationMember.findUnique({ where: { id: opts.preferredMemberId } });
-        if (leadEligibilityProblem(preferred, organizationId) === null) {
-          await assignLeadTx(tx, { lead, brokerMemberId: preferred!.id, assignedByMemberId: preferred!.id, source: 'SELF_ASSIGNED' });
-          routed = true;
-        }
-      }
-      if (!routed) await routeLeadTx(tx, lead);
-      return { lead: await tx.lead.findUniqueOrThrow({ where: { id: lead.id } }), created: true };
-    })
-  );
+  let routed = false;
+  if (opts.preferredMemberId) {
+    const preferred = await tx.organizationMember.findUnique({ where: { id: opts.preferredMemberId } });
+    if (leadEligibilityProblem(preferred, organizationId) === null) {
+      await assignLeadTx(tx, { lead, brokerMemberId: preferred!.id, assignedByMemberId: preferred!.id, source: 'SELF_ASSIGNED' });
+      routed = true;
+    }
+  }
+  if (!routed) await routeLeadTx(tx, lead);
+  return { lead: await tx.lead.findUniqueOrThrow({ where: { id: lead.id } }), created: true };
 }
 
 export async function ensureLead(opts: EnsureLeadOptions): Promise<Lead> {

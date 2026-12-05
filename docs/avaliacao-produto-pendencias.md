@@ -1,0 +1,85 @@
+# Avaliação de produto — o que falta (continuidade)
+
+**Atualizado em 05/12/2026 (2ª rodada: itens marcados "local, não publicado" ainda precisam de commit + deploy).** Referência: [`avaliacao-produto-arquitetura-zhivago.md`](avaliacao-produto-arquitetura-zhivago.md).
+
+A **primeira entrega** (P0.1–P0.6) está no ar desde 05/12/2026: servidor `6a1848f` (hotelapp) e site `4bc8e81` (zhivago-web).
+Este arquivo lista o que ficou parcial e o que ainda não começou, na ordem sugerida pelo próprio documento.
+
+---
+
+## 1. Como retomar
+
+1. Ler este arquivo e a seção correspondente do documento de avaliação.
+2. Subir o ambiente local: banco em `localhost:5433`, `npm run dev` em `hotelapp` e em `zhivago-web/apps/web`.
+3. Rodar os testes antes de mexer: `npm test` (63 unitários) e `npm run test:db` (5 suítes de integração no banco local), dentro de `hotelapp`.
+4. Migrations: escrever à mão e aplicar com `npx prisma migrate deploy` (o `migrate dev` não funciona neste ambiente). Sempre aditivas.
+5. Deploy: ver [`runbook-atualizacoes.md`](runbook-atualizacoes.md). Servidor primeiro (`ssh root@177.7.45.213 /opt/zhivago/deploy/vps/atualizar.sh`), site depois (push na `main` do zhivago-web).
+
+---
+
+## 2. Já entregue (para não refazer)
+
+| Item | Onde está |
+| --- | --- |
+| P0.1 Financeiro canônico (centavos, data do evento, legado) | `apps/server/src/lib/commercial-metrics.ts`, `zhivago-web/.../admin/RevenueView.tsx` |
+| P0.2 Aceite = valor acordado; fechar/desfazer com motivo | `apps/server/src/lib/negotiations.ts` (`registerDealClosure`, `undoAgreement`), rotas `POST /negotiations/:id/close` e `/undo` |
+| P0.3 Remover = arquivar | `apps/server/src/lib/listing-archive.ts` |
+| P0.4 Política única de reserva | `apps/server/src/lib/booking-policy.ts`, `cancelBookingCore` em `bookings.controller.ts` |
+| P0.5 Fila persistida + idempotência + conversa estável | `apps/server/src/lib/outbox.ts`, `outbox-handlers.ts`, `conversations.ts` |
+| P0.6 Perímetro da moderação + publicação por vínculo ativo | `apps/server/src/lib/chat-reports.ts`, `activeMembershipOf` em `listings.controller.ts` |
+| Testes no comando padrão e no build; checagem pós-deploy | `apps/server/package.json`, `apps/server/Dockerfile`, `deploy/vps/atualizar.sh` |
+
+---
+
+## 3. Parcial dentro dos P0 (ajustes pequenos)
+
+- [x] **P0.5 — lead antes da transação.** _Feito em 05/12 (local, não publicado):_ `ensureLeadTx` em `lib/leads.ts`; `createBooking` grava lead, atribuição, reserva, conversa e card na mesma transação. Reserva recusada (ex.: período ocupado) não deixa mais lead para trás. Coberto em `tests/p0-first-delivery.db.ts`.
+- [ ] **P0.6 — matriz de papéis completa.** Hoje os testes cobrem admin, cliente e ex-corretor. Falta um teste da matriz plataforma × imobiliária (OWNER, ADMIN, MANAGER, BROKER, ASSISTANT, INACTIVE) para leitura de conversa, publicação e moderação.
+- [ ] **P0.1 — CSV.** O documento sugeria suspender o CSV até recalcular; ele foi recalculado e mantido. Conferir com o negócio se basta.
+- [ ] **P0.4 — alteração após confirmação.** Hoje o preço é simplesmente bloqueado depois da confirmação. O documento fala em "alteração registrada e concordância das partes": se for preciso, criar um fluxo de alteração de reserva confirmada (proposta + aceite das duas partes + histórico).
+- [ ] **App mobile.** Ainda sem botões de fechar/desfazer acordo e sem campo de hóspedes. As rotas antigas que o app usa continuam funcionando (corpo opcional na denúncia e na reserva).
+
+---
+
+## 4. Pendências encontradas durante a entrega (fora do documento)
+
+- [x] **Desconto maior que o preço.** Uma reserva em produção tem `discountedPrice` R$ 500.000 sobre total R$ 8.888 (parece dado de teste). O sistema aceita "desconto" acima do total: validar `discountedPrice <= total` em `setBookingDiscount` e decidir o que fazer com o registro. _Validação feita em 05/12 (local, não publicada):_ `discountProblem` em `lib/booking-policy.ts` exige valor com desconto **menor** que o total do pedido (testes unitários e de banco). **Falta decidir** o que fazer com o registro antigo de R$ 500.000. Obs.: o aceite de negociação no chat (`negotiations.ts`) grava o valor acordado sem essa trava, de propósito (as duas partes concordaram).
+- [x] **Limite de requisições.** `@fastify/rate-limit` com 100 req/min **por IP** (`apps/server/src/server.ts`). Como o site no Netlify chama a API de poucos IPs (SSR e server actions), usuários diferentes podem dividir o mesmo limite. Avaliar `keyGenerator` por usuário/token ou por `x-forwarded-for` confiável. _Feito em 05/12 (local, não publicado):_ achado mais grave que o previsto: sem `trustProxy`, o `req.ip` era o do **Caddy**, então **todos os usuários dividiam os mesmos 100 req/min**. Agora `trustProxy: 1` (IP real via Caddy) e chave por usuário com token verificado (`lib/rate-limit-key.ts`). Conferido com servidor real. Resta: visitantes sem login vindos do SSR do Netlify ainda contam pelo IP do Netlify.
+- [ ] **Lint antigo no site.** 4 erros de ESLint pré-existentes (ex.: `HouseRules.tsx` linha ~135, `lib/actions/push.ts`). Não bloqueiam o build.
+
+---
+
+## 5. Próximo ciclo — tabela P1 do documento
+
+Ordem sugerida: primeiro o que o **piloto com imobiliárias** (seção 4, passo 3) precisa.
+
+### Prioridade 1 — necessários para o piloto
+- [ ] **P1 · CRM para quem atende fora do site.** Contato mínimo por imobiliária (nome, telefone, canal, próximo passo) sem exigir conta do cliente nem imóvel definido; vincular depois a uma conta existente, com confirmação. Ponto de partida: registro manual em `apps/server/src/controllers/leads.controller.ts` (~linha 511).
+- [ ] **P1 · Um lugar para decidir e agir — fila "Precisa de mim".** Última mensagem do cliente sem retorno, oportunidade nova sem responsável, prazo e próximo passo; abrir conversa e ficha a partir da fila. Manter Contatos (histórico), Conversas (responder) e Funil (gestão). Ver `zhivago-web/.../workspace/WorkspaceShell.tsx` e SLA em `apps/server/src/lib/leads.ts` (~896).
+- [ ] **P1 · Medir intenção e atendimento separadamente.** Eventos distintos: clique, primeira mensagem, resposta, atendimento externo confirmado, proposta, aceite, fechamento. Tempo desde a entrada do cliente e, à parte, desde a atribuição. Tirar "lead qualificado" automático por clique no WhatsApp (`leads.controller.ts` ~567, `workspace.controller.ts` ~77).
+
+### Prioridade 2 — qualidade do catálogo e do modelo
+- [ ] **P1 · Busca por modalidade.** Escolher modalidade antes da faixa de preço; mostrar unidade do valor; na diária, total do período com datas. Filtros, projeção e paginação no PostgreSQL (hoje o catálogo inteiro vai ao navegador: `ListingsExplorer.tsx` ~183 e ~281; API `listings.controller.ts` ~101).
+- [ ] **P1 · Aprovação e disponibilidade com significados próprios.** Separar publicação, disponibilidade comercial e verificação documental; `operationType` como fonte da modalidade, com conferência de consistência antes de migrar.
+- [ ] **P1 · Corretor que muda de imobiliária.** Hoje `OrganizationMember.userId` é único para sempre. Permitir um vínculo ativo por vez preservando os anteriores; transferência de atendimento e revogação de permissões na saída.
+
+### Prioridade 3 — escala e plataformas
+- [ ] **P1 · Web como referência para o app.** Contrato versionado e testes que exerçam web e app nos mesmos cenários (modalidade, preço, sessão, datas). Corrigir no app: calendário só para diária e saída diferente da entrada.
+- [ ] **P1 · Resposta previsível com bases maiores.** Agregações no banco, paginação estável de Contatos e do histórico do chat (hoje volta inteiro: `chat.controller.ts` ~183), carga representativa em homologação, medir p95.
+
+---
+
+## 6. Seção 3 do documento — arquitetura e processo (restante)
+
+- [ ] **Organizar a API em módulos** (catálogo, reservas, negociação, atendimento, moderação), com as regras chamadas igualmente por HTTP, Socket.IO e tarefas internas. Já começou: `booking-policy`, `listing-archive`, `commercial-metrics`, `outbox`.
+- [ ] **Homologação com testes de ponta a ponta** antes do deploy: sessão, calendário e operação de chat contra um ambiente separado (hoje os testes de integração rodam só no banco local).
+- [ ] **Ensaio de restauração** do banco e dos uploads a partir de uma cópia **fora da VPS** (hoje o backup fica na própria VPS em `deploy/vps/backups`).
+- [x] **Garantir que o build não "passe com zero testes".** _Feito em 05/12 (local, não publicado):_ o `Dockerfile` falha se o resumo do teste não mostrar `pass N` com N > 0 (reporter `spec` fixado no `npm test`). Conferido nos dois sentidos.
+
+---
+
+## 7. Seção 4 do documento — produto e negócio (não é código)
+
+- [ ] **Passo 3 — Pilotar com imobiliárias:** acompanhar uma equipe em uma praça, começando pelo aluguel mensal. Depende dos itens de Prioridade 1 acima.
+- [ ] **Passo 4 — Ampliar por evidência:** outras praças, app nativo e temporada só depois de medir demanda, cobertura de atendimento e estabilidade. Testar disposição a pagar antes de cobrar.
+- [ ] **Indicadores do piloto** (tabela do fim do documento): atendimentos qualificados com resposta efetiva e próximo passo, tempo de resposta (mediana e p90), qualidade de oferta e confiabilidade (duplicidades, reservas sem card, falhas de autorização, divergência entre painel e eventos).
