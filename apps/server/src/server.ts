@@ -19,6 +19,7 @@ import { organizationsRoutes } from './routes/organizations.routes.js';
 import { leadsRoutes } from './routes/leads.routes.js';
 import { Server as SocketIOServer } from 'socket.io';
 import { setupSocket } from './socket.js';
+import { startOutboxProcessor } from './lib/outbox.js';
 import { JWT_SECRET, ALLOWED_ORIGINS } from './lib/env.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -108,6 +109,8 @@ const start = async (): Promise<void> => {
   try {
     const port = Number(process.env['PORT']) || 3333;
     await app.listen({ port, host: '0.0.0.0' });
+    // Fila persistida de mensagens/notificações (lib/outbox.ts) — só depois do socket pronto.
+    startOutboxProcessor();
     console.log(`✅ HTTP Server running on http://localhost:${port}`);
   } catch (err) {
     app.log.error(err);

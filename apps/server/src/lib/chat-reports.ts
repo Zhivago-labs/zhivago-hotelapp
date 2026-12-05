@@ -59,3 +59,44 @@ export async function syncReportedFlag(conversationId: string): Promise<boolean>
   await prisma.$executeRaw`UPDATE "Conversation" SET "isReported" = ${open > 0} WHERE "id" = ${conversationId}`;
   return open > 0;
 }
+
+// ─── PERÍMETRO DA MODERAÇÃO ──────────────────────────────────────────────────
+// Uma regra só para painel, API e tempo real: o admin abre conversas em que participa ou que têm
+// (ou tiveram) denúncia — um "caso de moderação". Fora disso, nada de leitura por ID.
+
+export async function isModeratedConversation(conversationId: string): Promise<boolean> {
+  const found = await prisma.conversation.count({
+    where: { id: conversationId, ...moderatedConversationWhere },
+  });
+  return found > 0;
+}
+
+export async function adminMayAccessConversation(
+  adminId: string,
+  conversationId: string,
+  participantIds: string[]
+): Promise<boolean> {
+  return participantIds.includes(adminId) || (await isModeratedConversation(conversationId));
+}
+
+const ACCESS_LOG_WINDOW_MS = 30 * 60 * 1000;
+
+/**
+ * Trilha de abertura de conteúdo pela moderação (auditoria). Uma linha por admin e conversa a cada
+ * 30 min — reconexões e trocas de tela não inundam o log.
+ */
+export async function logModerationAccess(adminId: string, conversationId: string): Promise<void> {
+  const recent = await prisma.adminActionLog.findFirst({
+    where: {
+      adminId,
+      action: 'CONVERSATION_VIEW',
+      targetId: conversationId,
+      createdAt: { gte: new Date(Date.now() - ACCESS_LOG_WINDOW_MS) },
+    },
+    select: { id: true },
+  });
+  if (recent) return;
+  await prisma.adminActionLog.create({
+    data: { adminId, action: 'CONVERSATION_VIEW', targetType: 'CONVERSATION', targetId: conversationId },
+  });
+}

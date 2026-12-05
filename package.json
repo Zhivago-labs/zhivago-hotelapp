@@ -9,6 +9,8 @@
   "scripts": {
     "dev": "npm run dev --workspace=apps/server",
     "build": "npm run build --workspace=apps/server",
-    "start": "npm run start --workspace=apps/server"
+    "start": "npm run start --workspace=apps/server",
+    "test": "npm test --workspace=apps/server",
+    "test:db": "npm run test:db --workspace=apps/server"
   }
 }

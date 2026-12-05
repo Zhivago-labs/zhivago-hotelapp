@@ -75,52 +75,86 @@ test('organization metrics separate active members and attributed alumni across 
 
 test('booking request, calendar and confirmation agree on nights, price and adjacent stays', async () => {
   const day = (d: number) => new Date(Date.UTC(2099, 10, d));
-  const listing = { id: 'house', operationType: 'DAILY_RENT', minimumNights: 2, price: 200, cleaningFee: 80, ownerId: 'host' };
-  const rows = [{ id: 'existing', userId: 'guest-a', listingId: 'house', status: 'CONFIRMED', startDate: day(19), endDate: day(21) }];
+  const listing = { id: 'house', name: 'Casa', status: 'APPROVED', operationType: 'DAILY_RENT', minimumNights: 2, customMaxGuests: 4,
+    price: 200, cleaningFee: 80, ownerId: 'host', agentId: null, organizationId: null };
+  const rows: any[] = [{ id: 'existing', userId: 'guest-a', listingId: 'house', status: 'CONFIRMED', startDate: day(19), endDate: day(21) }];
+  const outbox: any[] = [];
   function overlaps(where: any) {
     assert(where.startDate.lt instanceof Date && where.endDate.gt instanceof Date);
-    return rows.filter(row => row.status === 'CONFIRMED' && row.startDate < where.startDate.lt && row.endDate > where.endDate.gt);
+    return rows.filter(row => row.status === 'CONFIRMED' && row.id !== where.id?.not && row.startDate < where.startDate.lt && row.endDate > where.endDate.gt);
   }
   const booking = {
     findMany: async ({ where }: any) => where.startDate ? overlaps(where) : rows.filter(row => row.status === 'CONFIRMED'),
     count: async ({ where }: any) => overlaps(where).length,
+    // Pedido idêntico em aberto (mesmo hóspede, imóvel e datas) = reenvio.
+    findFirst: async ({ where }: any) => rows.find(row => row.userId === where.userId && row.status === where.status
+      && +row.startDate === +where.startDate && +row.endDate === +where.endDate) ?? null,
     create: async ({ data }: any) => {
       const row = { ...data, id: String(rows.length), status: 'PENDING' };
       rows.push(row); return row;
     },
-    findUnique: async ({ where }: any) => ({ ...rows.find(row => row.id === where.id), listing }),
+    findUnique: async ({ where }: any) => where.userId_clientRequestId
+      ? rows.find(row => row.userId === where.userId_clientRequestId.userId && row.clientRequestId === where.userId_clientRequestId.clientRequestId) ?? null
+      : ({ ...rows.find(row => row.id === where.id), listing }),
     findUniqueOrThrow: async ({ where }: any) => rows.find(row => row.id === where.id)!,
     updateMany: async ({ where, data }: any) => {
-      const matches = rows.filter(row => row.id === where.id && row.status === where.status);
+      const allowed = where.status?.in ?? [where.status];
+      const matches = rows.filter(row => row.id === where.id && allowed.includes(row.status));
       matches.forEach(row => Object.assign(row, data));
       return { count: matches.length };
     },
   };
-  const chat = { id: 'chat', participants: [{ id: 'guest' }, { id: 'host' }] };
+  const chat = { id: 'chat', leadId: null, participants: [{ id: 'guest' }, { id: 'host' }] };
   Object.assign(persistence, { user, booking, listing: { findUnique: async () => listing },
     chatBlock: { findMany: async () => [] }, notification: { create: async () => ({}) }, userDevice: { findMany: async () => [] },
-    negotiation: { findMany: async () => [] }, message: { create: async () => ({}), updateMany: async () => ({}), findMany: async () => [] },
-    conversation: { findFirst: async () => chat, findUnique: async () => chat, update: async () => chat },
-    $transaction: async (task: (tx: { booking: typeof booking }) => unknown) => task({ booking }),
+    negotiation: { findMany: async () => [] },
+    message: { create: async () => ({ id: 'card' }), updateMany: async () => ({}), findMany: async () => [] },
+    conversation: { findFirst: async () => chat, findUnique: async () => chat, update: async () => chat, create: async () => chat },
+    outboxEvent: { createMany: async ({ data }: any) => { outbox.push(...data); return { count: data.length }; } },
+    $executeRaw: async () => 1,
+    $transaction: async (task: (tx: unknown) => unknown) => task(persistence),
   });
-  const request = (start: number, end: number, estimatedTotal?: number) => app.inject({
+  const request = (start: number, end: number, extra: Record<string, unknown> = {}) => app.inject({
     method: 'POST', url: '/listings/house/bookings', headers: headersFor('guest'),
-    payload: { startDate: day(start).toISOString(), endDate: day(end).toISOString(), estimatedTotal },
+    payload: { startDate: day(start).toISOString(), endDate: day(end).toISOString(), ...extra },
   });
   assert.equal((await request(21, 21)).statusCode, 400);
   assert.equal((await request(21, 22)).statusCode, 400);
-  assert.equal((await request(20, 22)).statusCode, 400);
-  assert.equal((await request(21, 23, 400)).statusCode, 409);
+  assert.equal((await request(20, 22)).statusCode, 409, 'período ocupado é conflito esperado');
+  assert.equal((await request(21, 23, { estimatedTotal: 400 })).statusCode, 409);
+  assert.equal((await request(21, 23, { guests: 5 })).statusCode, 400, 'acima da capacidade recebe orientação');
+  listing.status = 'REMOVED';
+  assert.equal((await request(21, 23)).statusCode, 409, 'anúncio arquivado não recebe pedido');
+  listing.status = 'APPROVED';
   assert.equal(rows.length, 1);
-  const pending = await request(21, 23, 480);
+
+  const pending = await request(21, 23, { estimatedTotal: 480, guests: 2, clientRequestId: 'req-0001-abc' });
   assert.equal(pending.statusCode, 201);
   assert.equal(pending.json().conversationId, chat.id);
-  assert.deepEqual([pending.json().booking.status, pending.json().booking.nights, pending.json().booking.price], ['PENDING', 2, 480]);
+  assert.deepEqual([pending.json().booking.status, pending.json().booking.nights, pending.json().booking.price, pending.json().booking.guests],
+    ['PENDING', 2, 480, 2]);
+  assert.ok(pending.json().booking.termsVersion, 'versão das condições gravada');
+  assert.deepEqual(outbox.map(e => e.type), ['EMIT_MESSAGE', 'NOTIFY'], 'card e aviso vão para a fila na mesma transação');
+
+  // Reenvio (mesma chave, ou mesmo pedido sem chave) devolve o mesmo pedido, sem duplicar.
+  const again = await request(21, 23, { estimatedTotal: 480, guests: 2, clientRequestId: 'req-0001-abc' });
+  assert.equal(again.statusCode, 200);
+  assert.equal(again.json().booking.id, pending.json().booking.id);
+  assert.equal((await request(21, 23)).json().booking.id, pending.json().booking.id);
+  assert.equal(rows.length, 2);
+
   const competing = await request(22, 24);
   const approve = (id: string) => app.inject({ method: 'PATCH', url: '/bookings/' + id + '/approve', headers: headersFor('host') });
   assert.equal((await approve(pending.json().booking.id)).statusCode, 200);
-  assert.equal((await approve(competing.json().booking.id)).statusCode, 400);
+  assert.ok(rows.find(r => r.id === pending.json().booking.id).confirmedAt instanceof Date, 'data de confirmação registrada');
+  assert.equal((await approve(competing.json().booking.id)).statusCode, 409);
   assert.equal((await app.inject({ url: '/listings/house/bookings' })).json().length, 2);
+
+  // Depois de confirmada, preço avulso não muda (só por negociação aceita pelas partes).
+  const discount = await app.inject({ method: 'PATCH', url: '/bookings/' + pending.json().booking.id + '/discount',
+    headers: headersFor('host'), payload: { discountedPrice: 400 } });
+  assert.equal(discount.statusCode, 409);
+
   listing.minimumNights = 1;
-  assert.equal((await request(23, 24, 280)).statusCode, 201);
+  assert.equal((await request(23, 24, { estimatedTotal: 280 })).statusCode, 201, 'entrada no dia da saída anterior é permitida');
 });

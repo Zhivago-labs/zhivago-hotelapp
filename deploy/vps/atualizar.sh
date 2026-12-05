@@ -56,9 +56,23 @@ else
   docker compose up -d --no-deps api
 fi
 
-echo "5/5 Testando https://$API_DOMAIN ..."
+# Checagem pós-troca: saúde, catálogo, sessão (rota protegida responde 401 sem token — não 500),
+# calendário de um anúncio público e handshake do tempo real (Socket.IO).
+smoke() {
+  local base="https://$API_DOMAIN"
+  curl -fsS -m 5 -o /dev/null "$base/hello" || return 1
+  local listings
+  listings=$(curl -fsS -m 10 "$base/listings") || return 1
+  [ "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' "$base/auth/me")" = "401" ] || return 1
+  local id
+  id=$(printf '%s' "$listings" | grep -o '"id":"[0-9a-f-]\{36\}"' | head -1 | cut -d'"' -f4)
+  if [ -n "$id" ]; then curl -fsS -m 5 -o /dev/null "$base/listings/$id/bookings" || return 1; fi
+  curl -fsS -m 5 -o /dev/null "$base/socket.io/?EIO=4&transport=polling" || return 1
+}
+
+echo "5/5 Testando https://$API_DOMAIN (saúde, catálogo, sessão, calendário, tempo real)..."
 for _ in $(seq 1 30); do
-  if curl -fsS -m 5 -o /dev/null "https://$API_DOMAIN/hello" && curl -fsS -m 10 -o /dev/null "https://$API_DOMAIN/listings"; then
+  if smoke; then
     docker image prune -f >/dev/null
     echo "OK: backend atualizado e respondendo."
     exit 0

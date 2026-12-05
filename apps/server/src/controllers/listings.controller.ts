@@ -10,8 +10,18 @@ import { saveListingPhoto, InvalidImageError } from '../lib/images.js';
 import { sendNotification } from '../services/notification.service.js';
 import { LEAD_DISTRIBUTION_ROLES } from '../lib/leads.js';
 import { logOrgAudit } from '../lib/organizations.js';
+import { archiveOrDeleteListing } from '../lib/listing-archive.js';
 
 const MAX_LISTING_IMAGES = 10;
+
+/**
+ * Vínculo com imobiliária que vale para agir AGORA. Quem saiu da equipe mantém a associação
+ * inativa (histórico preservado), mas publica e importa em nome próprio.
+ */
+async function activeMembershipOf(userId: string) {
+  const membership = await prisma.organizationMember.findUnique({ where: { userId } });
+  return membership?.status === 'ACTIVE' ? membership : null;
+}
 const MAX_FEATURES = 15;
 const MAX_NEIGHBORHOOD = 1500;
 
@@ -305,8 +315,8 @@ export async function createListing(
   if (role === 'ADMIN') {
     return reply.status(403).send({ error: 'Administradores não podem criar anúncios.' });
   }
-  const activeMembership = await prisma.organizationMember.findUnique({ where: { userId } });
-  if (activeMembership && (activeMembership.status !== 'ACTIVE' || !['OWNER', 'ADMIN', 'BROKER'].includes(activeMembership.role))) {
+  const activeMembership = await activeMembershipOf(userId);
+  if (activeMembership && !['OWNER', 'ADMIN', 'BROKER'].includes(activeMembership.role)) {
     return reply.status(403).send({ error: 'Sem permissão para criar anúncios nesta imobiliária.' });
   }
   const parts = request.parts();
@@ -398,7 +408,7 @@ export async function createListing(
     // B2B (Organization/OrganizationMember): quem pertence a uma organização cria o anúncio em
     // nome dela — organizationId no lugar de ownerId, agentId é quem criou, nunca os dois campos
     // preenchidos.
-    const membership = await prisma.organizationMember.findUnique({ where: { userId } });
+    const membership = await activeMembershipOf(userId);
 
     // Conta normal (sem organização): moderação automática — não passa por análise, publica direto.
     // Conta de imobiliária (organização): continua indo pra "PENDING", aprovado depois por
@@ -413,7 +423,7 @@ export async function createListing(
     }
     if (membership && assignedAgentId) {
       const chosen = await prisma.organizationMember.findUnique({ where: { userId: assignedAgentId } });
-      if (chosen && chosen.organizationId === membership.organizationId) {
+      if (chosen && chosen.status === 'ACTIVE' && chosen.organizationId === membership.organizationId) {
         resolvedAgentId = assignedAgentId;
       }
     }
@@ -706,8 +716,8 @@ export async function updateListing(
     }
     if (assumeBuildingLeads) {
       const targetBuildingId = updateData.buildingId ?? listing.buildingId;
-      const callerMembership = await prisma.organizationMember.findUnique({ where: { userId } });
-      if (targetBuildingId && callerMembership) {
+      const callerMembership = await activeMembershipOf(userId);
+      if (targetBuildingId && callerMembership && callerMembership.organizationId === listing.organizationId) {
         buildingLeadOwnershipError = await assumeBuildingLeadOwnership(targetBuildingId, listing.organizationId, callerMembership.id);
       }
     }
@@ -1085,8 +1095,8 @@ export async function importListings(
   reply: FastifyReply
 ): Promise<void> {
   const { id: ownerId } = request.user as { id: string };
-  const importMembership = await prisma.organizationMember.findUnique({ where: { userId: ownerId } });
-  if (importMembership && (importMembership.status !== 'ACTIVE' || !['OWNER', 'ADMIN', 'BROKER'].includes(importMembership.role))) {
+  const importMembership = await activeMembershipOf(ownerId);
+  if (importMembership && !['OWNER', 'ADMIN', 'BROKER'].includes(importMembership.role)) {
     return reply.status(403).send({ error: 'Sem permissão para importar anúncios nesta imobiliária.' });
   }
   const owner = await prisma.user.findUnique({ where: { id: ownerId }, select: { accountType: true } });
@@ -1251,6 +1261,11 @@ export async function deleteListing(
     return reply.status(403).send({ error: 'Sem permissão para remover este imóvel.' });
   }
 
-  await prisma.listing.delete({ where: { id } });
-  return reply.status(204).send();
+  // Arquivar (não apagar): ver lib/listing-archive.ts. Rascunho sem vínculos é excluído.
+  const body = (request.body ?? {}) as { reason?: unknown };
+  const result = await archiveOrDeleteListing({
+    listingId: id, actorId: userId, reason: typeof body.reason === 'string' ? body.reason.slice(0, 500) : null,
+  });
+  if (!result.ok) return reply.status(result.status).send({ error: result.error });
+  return reply.status(200).send({ deleted: result.deleted, archived: result.archived });
 }

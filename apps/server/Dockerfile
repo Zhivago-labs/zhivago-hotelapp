@@ -17,6 +17,10 @@ COPY packages/shared packages/shared
 
 RUN npm run build --workspace=apps/server
 
+# Testes automatizados (unitários, sem banco) antes de gerar a imagem: falhou, a versão atual
+# continua no ar (o atualizar.sh para no build).
+RUN npm test --workspace=apps/server
+
 # ─── Imagem final ─────────────────────────────────────────────────────────────
 FROM node:24-slim AS runtime
 WORKDIR /repo

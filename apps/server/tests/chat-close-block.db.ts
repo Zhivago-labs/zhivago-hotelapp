@@ -46,8 +46,12 @@ try {
   assert.ok(msgs2.some((m: any) => m.type === 'CONVERSATION_REOPENED'), 'mensagem de reabertura');
 
   // Encerrada pela administração: cliente não reabre
+  // (perímetro da moderação: o admin só age em conversa denunciada — caso de moderação)
   const admin = await prisma.user.create({ data: { name: 'admin', email: `admin.${tag}@test.local`, role: 'ADMIN' } });
-  await app.inject({ method: 'PATCH', url: `/conversations/${conv.id}/close`, headers: { authorization: `Bearer ${tok(admin, 'ADMIN')}` } });
+  const adminClose = () => app.inject({ method: 'PATCH', url: `/conversations/${conv.id}/close`, headers: { authorization: `Bearer ${tok(admin, 'ADMIN')}` } });
+  assert.equal((await adminClose()).statusCode, 403, 'admin não encerra conversa sem denúncia');
+  assert.equal((await call(customer, 'PATCH', `/conversations/${conv.id}/report`, { reason: 'HARASSMENT' })).statusCode, 200);
+  assert.equal((await adminClose()).statusCode, 200);
   d = (await call(customer, 'GET', `/conversations/${conv.id}`)).json();
   assert.equal(d.canReopen, false);
   assert.equal((await call(customer, 'PATCH', `/conversations/${conv.id}/reopen`)).statusCode, 403);

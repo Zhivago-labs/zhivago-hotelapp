@@ -5,6 +5,7 @@ import { prisma } from '../lib/prisma.js';
 import { publicationIssues } from '../lib/listing-publication.js';
 import { sendNotification } from '../services/notification.service.js';
 import { logAdminAction } from '../lib/admin-log.js';
+import { archiveOrDeleteListing } from '../lib/listing-archive.js';
 
 function adminId(request: FastifyRequest): string {
   return (request.user as { id: string }).id;
@@ -529,59 +530,41 @@ export async function rejectListing(
 }
 
 // ─── REMOVER IMÓVEL (admin) ───────────────────────────────────────────────────
-// Imóvel com histórico (leads do CRM, reservas, propostas, conversas) não é apagado: a exclusão
-// física falharia por FK nos leads e, onde há cascade, apagaria reservas/conversas de terceiros.
-// Nesses casos ele vira REMOVED (sai do catálogo e das buscas, histórico preservado).
+// Mesma operação de arquivamento do anunciante (lib/listing-archive.ts), com motivo obrigatório
+// para a moderação. Rascunho sem vínculos é excluído; o resto sai da busca com histórico preservado.
 
 export async function adminDeleteListing(
   request: FastifyRequest,
   reply: FastifyReply
 ): Promise<void> {
   const { id } = request.params as { id: string };
+  const body = (request.body ?? {}) as { reason?: unknown };
+  const reason = typeof body.reason === 'string' ? body.reason.slice(0, 500) : '';
 
   const listing = await prisma.listing.findUnique({
     where: { id },
-    select: {
-      id: true,
-      name: true,
-      status: true,
-      ownerId: true,
-      organizationId: true,
-      _count: { select: { leads: true, bookings: true, offers: true, conversations: true } },
-    },
+    select: { id: true, name: true, status: true, ownerId: true, organizationId: true },
   });
   if (!listing) return reply.status(404).send({ error: 'Imóvel não encontrado.' });
 
-  const c = listing._count;
-  const hasHistory = c.leads + c.bookings + c.offers + c.conversations > 0;
+  const result = await archiveOrDeleteListing({ listingId: id, actorId: adminId(request), reason, requireReason: true });
+  if (!result.ok) return reply.status(result.status).send({ error: result.error });
 
-  if (hasHistory) {
-    if (listing.status !== 'REMOVED') {
-      await prisma.listing.update({ where: { id }, data: { status: 'REMOVED' } });
-      await notifyModeration(
-        listing,
-        'Anúncio Removido',
-        `O imóvel "${listing.name}" foi removido do catálogo pela moderação.`
-      );
-    }
-    await logAdminAction({
-      adminId: adminId(request),
-      action: 'LISTING_REMOVE',
-      targetType: 'LISTING',
-      targetId: id,
-      metadata: { from: listing.status, history: c },
-    });
-    return reply.send({ removed: true, deleted: false });
+  if (result.archived && !result.alreadyArchived) {
+    await notifyModeration(
+      listing,
+      'Anúncio Removido',
+      `O imóvel "${listing.name}" foi retirado do catálogo pela moderação. Motivo: ${reason.trim()}`
+    );
   }
-
-  await prisma.listing.delete({ where: { id } });
-
   await logAdminAction({
     adminId: adminId(request),
-    action: 'LISTING_DELETE',
+    action: result.deleted ? 'LISTING_DELETE' : 'LISTING_REMOVE',
     targetType: 'LISTING',
     targetId: id,
+    reason: reason.trim(),
+    metadata: { from: listing.status },
   });
 
-  return reply.send({ removed: true, deleted: true });
+  return reply.send({ removed: true, deleted: result.deleted });
 }

@@ -5,8 +5,9 @@ import { z } from 'zod';
 import { ensureLead, getCurrentAssignment, canManageListingConversation } from '../lib/leads.js';
 import { CHAT_COMMANDS, findActionablePending, findPendingRound, getIO } from '../socket.js';
 import { sendNotification } from '../services/notification.service.js';
+import { findOrCreateCustomerConversation } from '../lib/conversations.js';
 import { CHAT_BLOCKED_MESSAGE, canRemoveChatBlock, chatBlocksBetween, isChatBlocked } from '../lib/chat-blocks.js';
-import { ADMIN_ROOM, REPORT_REASONS, REPORT_REASON_LABELS, emitToAdmins, moderatedConversationWhere, notifyAdmins, syncReportedFlag } from '../lib/chat-reports.js';
+import { adminMayAccessConversation, logModerationAccess, REPORT_REASONS, REPORT_REASON_LABELS, emitToAdmins, moderatedConversationWhere, notifyAdmins, syncReportedFlag } from '../lib/chat-reports.js';
 
 const LEAD_STATUSES_WITHOUT_NEGOTIATE_COMMAND = new Set(['NEGOTIATION', 'WON', 'LOST']);
 const COMMAND_BY_TRIGGER = Object.fromEntries(CHAT_COMMANDS.map((c) => [c.trigger, c]));
@@ -45,7 +46,13 @@ async function computeAvailableCommands(
   // Admin da plataforma no lado do cliente não negocia (não aluga nem compra) — sem /proposta,
   // /comprar ou /contraproposta; só /retirar alguma proposta antiga, se houver.
   const adminAsCustomer = isAdmin && !canManage;
-  if (adminAsCustomer) {
+  // Acordo vigente (valor acordado ou fechamento registrado) nesta conversa: sem nova proposta.
+  const agreementInForce = (await prisma.negotiation.count({
+    where: { conversationId: conversation.id, status: { in: ['AGREED', 'DEAL_CLOSED'] } },
+  })) > 0;
+  if (agreementInForce) {
+    // nenhum comando de proposta — o card do acordo oferece fechar ou desfazer
+  } else if (adminAsCustomer) {
     const pending = await findPendingRound(conversation.id, viewerId);
     if (pending && pending.from !== 'theirs') commands.push(COMMAND_BY_TRIGGER['/retirar']!);
   } else if (property.status === 'APPROVED' && (property.acceptsNegotiation || isSale)) {
@@ -192,15 +199,15 @@ export async function getMessages(request: FastifyRequest, reply: FastifyReply) 
       include: { participants: true }
     });
 
-    /**
-     * BYPASS DE SEGURANÇA PARA ADMINS (AUDITORIA):
-     * Apenas participantes da conversa podem carregar o histórico de mensagens.
-     * No entanto, se o usuário for ADMIN (`userRole === 'ADMIN'`), ele tem permissão de 
-     * ler as mensagens para realizar a mediação de denúncias de golpe/má conduta.
-     */
-    const isAdmin = userRole === 'ADMIN';
-    if (!conversation || (!isAdmin && !conversation.participants.some(p => p.id === userId))) {
-      return reply.status(403).send({ message: 'Access denied' });
+    // Participantes leem; a administração lê só casos de moderação (conversa denunciada) e cada
+    // abertura fica na auditoria — ver lib/chat-reports.ts.
+    if (!conversation) return reply.status(403).send({ message: 'Access denied' });
+    const participantIds = conversation.participants.map(p => p.id);
+    if (!participantIds.includes(userId)) {
+      if (userRole !== 'ADMIN' || !(await adminMayAccessConversation(userId, conversationId, participantIds))) {
+        return reply.status(403).send({ message: 'Access denied' });
+      }
+      await logModerationAccess(userId, conversationId);
     }
 
     const messages = await prisma.message.findMany({
@@ -251,8 +258,11 @@ export async function getConversation(request: FastifyRequest, reply: FastifyRep
 
     // Semelhante ao getMessages, valida permissão de leitura de metadados da conversa
     const isAdmin = userRole === 'ADMIN';
-    if (!conversation || (!isAdmin && !conversation.participants.some(p => p.id === userId))) {
-      return reply.status(403).send({ message: 'Access denied' });
+    if (!conversation) return reply.status(403).send({ message: 'Access denied' });
+    if (!conversation.participants.some(p => p.id === userId)) {
+      if (!isAdmin || !(await adminMayAccessConversation(userId, conversationId, conversation.participants.map(p => p.id)))) {
+        return reply.status(403).send({ message: 'Access denied' });
+      }
     }
 
     // Quem pode aprovar/recusar reserva ou proposta nesta conversa (ver canManageListingConversation
@@ -357,7 +367,8 @@ export async function createOrGetConversation(request: FastifyRequest, reply: Fa
       where: {
         propertyId: listingId,
         participants: { some: { id: userId } }
-      }
+      },
+      orderBy: { createdAt: 'asc' },
     });
 
     if (existingConversation) {
@@ -379,6 +390,10 @@ export async function createOrGetConversation(request: FastifyRequest, reply: Fa
     if (listing.status === 'SOLD' || listing.status === 'RENTED') {
       const closedAs = listing.status === 'SOLD' ? 'vendido' : 'alugado';
       return reply.status(400).send({ message: `Este imóvel já foi ${closedAs} e não aceita novas negociações.` });
+    }
+    // Arquivado, rascunho, em análise ou rejeitado: sem conversa nova (as já existentes seguem).
+    if (listing.status !== 'APPROVED') {
+      return reply.status(400).send({ message: 'Este anúncio não está disponível para novos contatos.' });
     }
 
     // Imóvel de organização: autoridade é o Lead + responsável atual (seção 24/108 da spec) — não
@@ -406,15 +421,12 @@ export async function createOrGetConversation(request: FastifyRequest, reply: Fa
         if (broker && broker.userId !== userId) participantIds.push(broker.userId);
       }
 
-      const newConversation = await prisma.conversation.create({
-        data: {
-          propertyId: listingId,
-          leadId: lead.id,
-          participants: { connect: participantIds.map((id) => ({ id })) },
-        },
-      });
-
-      return reply.status(201).send(newConversation);
+      const { conversation, created } = await prisma.$transaction((tx) =>
+        findOrCreateCustomerConversation(tx, {
+          listingId, customerId: userId, contactId: participantIds[1] ?? null, leadId: lead.id,
+        }));
+      const { participants: _p, ...plain } = conversation;
+      return reply.status(created ? 201 : 200).send(plain);
     }
 
     // Pessoa física: sem CRM/Lead — contato continua sendo o dono do imóvel.
@@ -423,16 +435,10 @@ export async function createOrGetConversation(request: FastifyRequest, reply: Fa
       return reply.status(400).send({ message: 'Listing has no owner to contact' });
     }
 
-    const newConversation = await prisma.conversation.create({
-      data: {
-        propertyId: listingId,
-        participants: {
-          connect: [{ id: userId }, { id: contactId }]
-        }
-      }
-    });
-
-    return reply.status(201).send(newConversation);
+    const { conversation, created } = await prisma.$transaction((tx) =>
+      findOrCreateCustomerConversation(tx, { listingId, customerId: userId, contactId, leadId: null }));
+    const { participants: _p, ...plain } = conversation;
+    return reply.status(created ? 201 : 200).send(plain);
   } catch (error) {
     console.error(error);
     if (error instanceof z.ZodError) {
@@ -620,6 +626,9 @@ export async function closeConversation(request: FastifyRequest, reply: FastifyR
 
   const isAdmin = role === 'ADMIN';
   const participantIds = conversation.participants.map((p) => p.id);
+  if (isAdmin && !(await adminMayAccessConversation(userId, conversationId, participantIds))) {
+    return reply.status(403).send({ message: 'Esta conversa não é um caso de moderação.' });
+  }
   if (!isAdmin) {
     if (!conversation.property.organizationId) {
       return reply.status(403).send({ message: 'Encerrar conversas é exclusivo de imobiliárias.' });
@@ -663,6 +672,9 @@ export async function reopenConversation(request: FastifyRequest, reply: Fastify
 
   const isAdmin = role === 'ADMIN';
   const participantIds = conversation.participants.map((p) => p.id);
+  if (isAdmin && !(await adminMayAccessConversation(userId, conversationId, participantIds))) {
+    return reply.status(403).send({ message: 'Esta conversa não é um caso de moderação.' });
+  }
   if (!isAdmin) {
     if (conversation.closedBy === 'ADMIN') {
       return reply.status(403).send({ message: 'Esta conversa foi encerrada pela administração e só ela pode reabrir.' });

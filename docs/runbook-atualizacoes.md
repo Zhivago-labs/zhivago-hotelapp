@@ -64,10 +64,22 @@ O script faz, em ordem:
 
 1. `git pull` — se nada mudou, ou só mudou coisa fora do backend (ex.: só `docs/`), para aqui;
 2. backup do banco + uploads (`backup.sh`);
-3. build da imagem nova — **a versão atual continua no ar** durante o build;
+3. build da imagem nova — **a versão atual continua no ar** durante o build. O build roda os testes
+   unitários (`npm test`); se algum falhar, o build para e nada é trocado;
 4. `prisma migrate deploy`, se o commit trouxe migration nova;
-5. troca do container (poucos segundos fora do ar) e teste em `https://api.zhivago.com.br/hello` e
-   `/listings`. Se o teste falhar, **volta sozinho pra imagem anterior** e mostra os logs.
+5. troca do container (poucos segundos fora do ar) e checagem em `https://api.zhivago.com.br`: saúde
+   (`/hello`), catálogo (`/listings`), sessão (`/auth/me` sem token tem que dar 401, não 500),
+   calendário de um anúncio público e handshake do tempo real (`/socket.io`). Se falhar, **volta
+   sozinho pra imagem anterior** e mostra os logs.
+
+**Testes antes de subir** (na máquina de desenvolvimento, com o banco local): `npm test` (unitários,
+sem banco) e `npm run test:db` (integração: cria dados no banco local, exercita as rotas e apaga tudo).
+
+**Fila de eventos (outbox):** mensagens em tempo real e notificações de reserva/proposta/aceite saem de
+uma fila no próprio Postgres (`OutboxEvent`), processada pelo servidor a cada 2 s com retentativas.
+Para ver se algo travou: `docker compose exec -T db psql -U zhivago -d zhivago -c "select type, status,
+attempts, \"lastError\" from \"OutboxEvent\" where status <> 'DONE' order by \"createdAt\" desc limit 20;"`
+(eventos `FAILED` pararam após 8 tentativas; o negócio em si já está gravado).
 
 `atualizar.sh --forcar` reconstrói mesmo sem commit novo.
 

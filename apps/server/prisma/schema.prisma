@@ -163,6 +163,13 @@ model Listing {
   status       String   @default("PENDING") // "DRAFT" | "PENDING" | "APPROVED" | "REJECTED" | "REMOVED" | "SOLD" | "RENTED"
   rejectReason String?
 
+  // Arquivamento (status REMOVED): sai da busca e não recebe negócios novos; reservas, conversas,
+  // propostas e denúncias continuam consultáveis pelas partes. Exclusão física só para rascunho
+  // sem vínculos (ver lib/listing-archive.ts).
+  archivedAt    DateTime?
+  archivedById  String?
+  archiveReason String?
+
   viewCount    Int      @default(0)
 
   ownerId      String?
@@ -265,6 +272,19 @@ model Booking {
   subtotal            Float?
   total               Float?
 
+  // Política única de reserva (lib/booking-policy.ts): hóspedes informados, versão das condições
+  // aceitas no pedido e a trilha de confirmação/cancelamento (com data do evento — o financeiro
+  // usa confirmedAt; reservas anteriores sem a data caem na regra de legado).
+  guests        Int?
+  termsVersion  String?
+  confirmedAt   DateTime?
+  cancelledAt   DateTime?
+  cancelledById String?
+  cancelReason  String?
+
+  // Idempotência: repetir o mesmo pedido (mesma chave do cliente) devolve a mesma reserva.
+  clientRequestId String?
+
   listingId String
   listing   Listing  @relation(fields: [listingId], references: [id], onDelete: Cascade)
 
@@ -276,6 +296,8 @@ model Booking {
 
   negotiations Negotiation[]
   review       Review?
+
+  @@unique([userId, clientRequestId])
 
   createdAt DateTime @default(now())
 
@@ -795,8 +817,12 @@ model Offer {
   leadId String?
   lead   Lead?   @relation(fields: [leadId], references: [id], onDelete: SetNull)
 
+  // Idempotência da rodada: o mesmo envio (mesma chave de quem propôs) não cria outra proposta.
+  clientRequestId String?
+
   createdAt     DateTime @default(now())
 
+  @@unique([proposedById, clientRequestId])
   @@index([listingId])
   @@index([buyerId])
   @@index([leadId])
@@ -808,11 +834,20 @@ model Offer {
 model Negotiation {
   id            String @id @default(uuid())
   operationType String // "SALE" | "MONTHLY_RENT" | "DAILY_RENT" — snapshot do anúncio na abertura
-  status        String @default("OPEN") // "OPEN" | "AGREED" | "CLOSED" | "EXPIRED"
+  // OPEN → AGREED ("valor acordado") → DEAL_CLOSED ("fechamento registrado"). Acordo ou
+  // fechamento podem ser desfeitos (volta a OPEN, com motivo em NegotiationEvent). CLOSED =
+  // encerrada sem acordo (recusa/retirada/outra negociação fechou); EXPIRED = rodadas venceram.
+  status        String @default("OPEN") // "OPEN" | "AGREED" | "DEAL_CLOSED" | "CLOSED" | "EXPIRED"
 
   // Preço do anúncio (venda/mensal) ou total da reserva (diária) quando a negociação abriu.
   referencePrice Float
   agreedValue    Float?
+  // Datas dos eventos comerciais (o financeiro usa estas datas). Acordos anteriores a esta versão
+  // não têm agreedAt e aparecem como legado a revisar.
+  agreedAt       DateTime?
+  dealClosedAt   DateTime?
+
+  events NegotiationEvent[]
 
   listingId String
   listing   Listing @relation(fields: [listingId], references: [id], onDelete: Cascade)
@@ -840,6 +875,37 @@ model Negotiation {
   @@index([conversationId])
   @@index([customerId])
   @@index([leadId])
+}
+
+// Histórico dos marcos comerciais de uma negociação: quem, quando, valor e motivo.
+model NegotiationEvent {
+  id            String      @id @default(uuid())
+  negotiationId String
+  negotiation   Negotiation @relation(fields: [negotiationId], references: [id], onDelete: Cascade)
+  type          String      // "AGREED" | "DEAL_CLOSED" | "UNDONE"
+  actorId       String?
+  value         Float?
+  reason        String?
+  createdAt     DateTime    @default(now())
+
+  @@index([negotiationId, createdAt])
+}
+
+// Fila persistida (outbox) para efeitos colaterais — mensagens no chat, notificações, cards.
+// A decisão comercial e o evento pendente são gravados na mesma transação; um processador no
+// servidor publica com retentativas (lib/outbox.ts). Push indisponível não desfaz o negócio.
+model OutboxEvent {
+  id            String    @id @default(uuid())
+  type          String
+  payload       Json
+  status        String    @default("PENDING") // "PENDING" | "DONE" | "FAILED"
+  attempts      Int       @default(0)
+  nextAttemptAt DateTime  @default(now())
+  lastError     String?
+  createdAt     DateTime  @default(now())
+  processedAt   DateTime?
+
+  @@index([status, nextAttemptAt])
 }
 
 // ─── BLOQUEIO DE CHAT ────────────────────────────────────────────────────────

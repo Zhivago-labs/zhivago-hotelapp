@@ -8,7 +8,9 @@
     "dev": "tsx watch src/server.ts",
     "build": "prisma generate && tsc",
     "start": "node dist/server.js",
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "test": "tsx --test tests/*.test.ts src/**/*.test.ts",
+    "test:db": "tsx tests/chat-close-block.db.ts && tsx tests/crm-contacts-distribution.db.ts && tsx tests/p0-first-delivery.db.ts && tsx tests/showcase-permissions.ts && tsx tests/workspace-permissions.ts",
+    "test:all": "npm test && npm run test:db"
   },
   "keywords": [],
   "author": "",

@@ -1,8 +1,10 @@
 import { Prisma } from '@prisma/client';
 import { prisma } from './prisma.js';
-import { canManageListingConversation, advanceLeadBySystem } from './leads.js';
+import { canManageListingConversation, advanceLeadBySystem, transitionLead } from './leads.js';
 import { sendNotification } from '../services/notification.service.js';
 import { getIO } from '../socket.js';
+import { adminMayAccessConversation } from './chat-reports.js';
+import { enqueue, kickOutbox, notifyEvents, type OutboxEvent } from './outbox.js';
 import { isRequestExpired, overlappingStay } from './bookings.js';
 import { CHAT_BLOCKED_MESSAGE, isChatBlocked } from './chat-blocks.js';
 
@@ -50,7 +52,11 @@ const negotiationInclude = {
     orderBy: { createdAt: 'asc' as const },
     include: { proposedBy: { select: { id: true, name: true } } },
   },
+  events: { orderBy: { createdAt: 'asc' as const } },
 };
+
+/** Venda e locação mensal têm acordo e fechamento separados; diária confirma a reserva no aceite. */
+export const DEAL_OPERATIONS = new Set(['SALE', 'MONTHLY_RENT']);
 
 type NegotiationWithOffers = Prisma.NegotiationGetPayload<{ include: typeof negotiationInclude }>;
 
@@ -66,6 +72,11 @@ function toSnapshot(negotiation: NegotiationWithOffers) {
     status: negotiation.status,
     referencePrice: negotiation.referencePrice,
     agreedValue: negotiation.agreedValue,
+    agreedAt: negotiation.agreedAt,
+    dealClosedAt: negotiation.dealClosedAt,
+    // Acordo de antes da separação aceite × fechamento (sem data de acordo): legado a revisar.
+    legacy: negotiation.status === 'AGREED' && !negotiation.agreedAt && DEAL_OPERATIONS.has(negotiation.operationType),
+    events: negotiation.events.map((e) => ({ type: e.type, value: e.value, reason: e.reason, actorId: e.actorId, createdAt: e.createdAt })),
     createdAt: negotiation.createdAt,
     rounds: negotiation.offers.map((offer) => ({
       id: offer.id,
@@ -85,7 +96,7 @@ function toSnapshot(negotiation: NegotiationWithOffers) {
 
 export type NegotiationSnapshot = ReturnType<typeof toSnapshot>;
 
-async function loadSnapshot(negotiationId: string): Promise<NegotiationSnapshot> {
+export async function loadSnapshot(negotiationId: string): Promise<NegotiationSnapshot> {
   const negotiation = await prisma.negotiation.findUniqueOrThrow({
     where: { id: negotiationId },
     include: negotiationInclude,
@@ -120,7 +131,9 @@ export async function listConversationNegotiations(
     include: { participants: { select: { id: true } } },
   });
   if (!conversation) return fail(404, 'Conversa não encontrada.');
-  if (userRole !== 'ADMIN' && !conversation.participants.some((p) => p.id === userId)) {
+  const participantIds = conversation.participants.map((p) => p.id);
+  if (!participantIds.includes(userId)
+    && (userRole !== 'ADMIN' || !(await adminMayAccessConversation(userId, conversationId, participantIds)))) {
     return fail(403, 'Sem permissão.');
   }
 
@@ -137,19 +150,32 @@ export async function listConversationNegotiations(
  * Reserva aprovada, recusada ou cancelada por fora da negociação (botões de reserva, painel):
  * a negociação de valor dela perde o objeto e é encerrada, com a rodada pendente cancelada.
  */
-export async function closeNegotiationsForBooking(bookingId: string): Promise<void> {
-  const open = await prisma.negotiation.findMany({
+/**
+ * Encerra as negociações abertas de uma reserva (recusada/cancelada/confirmada por outro caminho)
+ * dentro da transação da decisão; devolve os eventos de publicação para a fila.
+ */
+export async function closeNegotiationsForBookingTx(tx: Prisma.TransactionClient, bookingId: string): Promise<OutboxEvent[]> {
+  const open = await tx.negotiation.findMany({
     where: { bookingId, status: 'OPEN' },
     include: { conversation: { include: { participants: { select: { id: true } } } } },
   });
+  const events: OutboxEvent[] = [];
   for (const negotiation of open) {
-    await prisma.$transaction([
-      prisma.offer.updateMany({ where: { negotiationId: negotiation.id, status: 'PENDING' }, data: { status: 'CANCELLED' } }),
-      prisma.negotiation.update({ where: { id: negotiation.id }, data: { status: 'CLOSED' } }),
-    ]);
-    const participantIds = negotiation.conversation?.participants.map((p) => p.id) ?? [];
-    emitToParticipants(participantIds, 'negotiationUpdated', await loadSnapshot(negotiation.id));
+    await tx.offer.updateMany({ where: { negotiationId: negotiation.id, status: 'PENDING' }, data: { status: 'CANCELLED' } });
+    await tx.negotiation.update({ where: { id: negotiation.id }, data: { status: 'CLOSED' } });
+    const userIds = negotiation.conversation?.participants.map((p) => p.id) ?? [];
+    events.push({ type: 'EMIT_NEGOTIATION', payload: { negotiationId: negotiation.id, userIds } });
   }
+  return events;
+}
+
+export async function closeNegotiationsForBooking(bookingId: string): Promise<void> {
+  const events = await prisma.$transaction(async (tx) => {
+    const list = await closeNegotiationsForBookingTx(tx, bookingId);
+    await enqueue(tx, list);
+    return list;
+  });
+  if (events.length) kickOutbox();
 }
 
 // ─── Partes ─────────────────────────────────────────────────────────────────────────────────
@@ -220,13 +246,26 @@ export async function proposeRound({
   conversationId,
   value,
   paymentMethod,
+  clientRequestId,
 }: {
   actorId: string;
   conversationId: string;
   value: number;
   paymentMethod?: string | null | undefined;
+  /** Chave de idempotência: o mesmo envio devolve a mesma rodada, sem criar outra. */
+  clientRequestId?: string | null | undefined;
 }): Promise<Result> {
   if (!Number.isFinite(value) || value <= 0) return fail(400, 'Informe um valor maior que zero.');
+
+  if (clientRequestId) {
+    const previous = await prisma.offer.findUnique({
+      where: { proposedById_clientRequestId: { proposedById: actorId, clientRequestId } },
+      select: { negotiationId: true },
+    });
+    if (previous?.negotiationId) {
+      return { status: 200, body: { negotiation: await loadSnapshot(previous.negotiationId), replayed: true } };
+    }
+  }
 
   const conversation = await prisma.conversation.findUnique({
     where: { id: conversationId },
@@ -275,6 +314,18 @@ export async function proposeRound({
     include: { offers: true, booking: true },
   });
 
+  if (!open && DEAL_OPERATIONS.has(listing.operationType)) {
+    const agreed = await prisma.negotiation.findFirst({
+      where: { conversationId, status: { in: ['AGREED', 'DEAL_CLOSED'] } },
+      select: { status: true },
+    });
+    if (agreed) {
+      return fail(409, agreed.status === 'AGREED'
+        ? 'Já existe um valor acordado nesta conversa. Registre o fechamento ou desfaça o acordo antes de negociar de novo.'
+        : 'O fechamento deste negócio já foi registrado. Para negociar de novo, desfaça o fechamento informando o motivo.');
+    }
+  }
+
   const pending = open?.offers.find((o) => o.status === 'PENDING') ?? null;
   if (pending) {
     const pendingSide: Side = pending.proposedById === customerId ? 'CUSTOMER' : 'LISTING';
@@ -309,6 +360,7 @@ export async function proposeRound({
 
   let negotiationId: string;
   let offerId: string;
+  let messageId: string;
   try {
     const result = await prisma.$transaction(async (tx) => {
       let negotiation = open;
@@ -351,13 +403,46 @@ export async function proposeRound({
           negotiationId: negotiation.id,
           previousOfferId: pending?.id ?? null,
           leadId: conversation.leadId,
+          clientRequestId: clientRequestId ?? null,
         },
       });
-      return { negotiationId: negotiation.id, offerId: offer.id };
+
+      // Card da rodada e eventos de publicação na mesma transação da proposta.
+      const isCounterRound = !!pending;
+      const card = await tx.message.create({
+        data: {
+          content: `${isCounterRound ? 'Contraproposta' : 'Proposta'}: ${formatBRL(value)}${unit === 'MONTHLY' ? '/mês' : ''}${effectivePaymentMethod ? ` via ${effectivePaymentMethod}` : ''}`,
+          type: 'NEGOTIATION_ROUND',
+          metadata: JSON.stringify({ negotiationId: negotiation.id, offerId: offer.id }),
+          senderId: actorId,
+          conversationId,
+        },
+        select: { id: true },
+      });
+      await tx.conversation.update({ where: { id: conversationId }, data: { updatedAt: new Date() } });
+      const actorName = (await tx.user.findUnique({ where: { id: actorId }, select: { name: true } }))?.name ?? 'Alguém';
+      await enqueue(tx, [
+        { type: 'EMIT_MESSAGE', payload: { messageId: card.id } },
+        { type: 'EMIT_NEGOTIATION', payload: { negotiationId: negotiation.id, userIds: participantIds } },
+        ...notifyEvents(participantIds.filter((id) => id !== actorId),
+          isCounterRound ? 'Nova contraproposta' : 'Nova proposta de valor',
+          `${actorName}: ${formatBRL(value)}${unit === 'MONTHLY' ? '/mês' : ''} para "${listing.name}".`, 'INFO'),
+      ]);
+      return { negotiationId: negotiation.id, offerId: offer.id, messageId: card.id };
     });
     negotiationId = result.negotiationId;
     offerId = result.offerId;
+    messageId = result.messageId;
   } catch (error) {
+    if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002' && clientRequestId) {
+      const previous = await prisma.offer.findUnique({
+        where: { proposedById_clientRequestId: { proposedById: actorId, clientRequestId } },
+        select: { negotiationId: true },
+      });
+      if (previous?.negotiationId) {
+        return { status: 200, body: { negotiation: await loadSnapshot(previous.negotiationId), replayed: true } };
+      }
+    }
     // STALE: a rodada pendente mudou no meio (outro aceite/contraproposta). P2002: duas
     // aberturas concorrentes na mesma conversa esbarraram no índice único parcial.
     if ((error instanceof Error && error.message === 'STALE') ||
@@ -367,31 +452,11 @@ export async function proposeRound({
     throw error;
   }
 
+  kickOutbox();
   const isCounter = !!pending;
-  const unitSuffix = unit === 'MONTHLY' ? '/mês' : '';
-  const label = isCounter ? 'Contraproposta' : 'Proposta';
-  const message = await prisma.message.create({
-    data: {
-      content: `${label}: ${formatBRL(value)}${unitSuffix}${effectivePaymentMethod ? ` via ${effectivePaymentMethod}` : ''}`,
-      type: 'NEGOTIATION_ROUND',
-      metadata: JSON.stringify({ negotiationId, offerId }),
-      senderId: actorId,
-      conversationId,
-    },
-    include: { sender: senderSelect },
-  });
-  await prisma.conversation.update({ where: { id: conversationId }, data: { updatedAt: new Date() } });
-
+  void offerId;
+  const message = await prisma.message.findUniqueOrThrow({ where: { id: messageId }, include: { sender: senderSelect } });
   const snapshot = await loadSnapshot(negotiationId);
-  emitToParticipants(participantIds, 'receiveMessage', message);
-  emitToParticipants(participantIds, 'negotiationUpdated', snapshot);
-
-  await notifyOthers(
-    participantIds,
-    actorId,
-    isCounter ? 'Nova contraproposta' : 'Nova proposta de valor',
-    `${message.sender.name}: ${formatBRL(value)}${unitSuffix} para "${listing.name}".`
-  );
 
   if (conversation.leadId) {
     try {
@@ -459,29 +524,54 @@ export async function respondToRound({
   let resolutionText: string;
   let notificationTitle: string;
 
+  if (action === 'ACCEPT') {
+    const effect =
+      negotiation.operationType === 'DAILY_RENT'
+        ? ' A reserva foi confirmada com esse valor.'
+        : ' Valor acordado — o anúncio continua disponível até o fechamento ser registrado.';
+    resolutionText = `✅ ${actor.name} aceitou a proposta de ${valueText}.${effect}`;
+    notificationTitle = 'Proposta aceita! 🎉';
+  } else {
+    resolutionText =
+      action === 'REJECT'
+        ? `❌ ${actor.name} recusou a proposta de ${valueText}.`
+        : `↩️ ${actor.name} retirou a proposta de ${valueText}.`;
+    notificationTitle = action === 'REJECT' ? 'Proposta recusada' : 'Proposta retirada';
+  }
+
+  /** Mensagem do desfecho + cards antigos + publicação + avisos — na transação da decisão. */
+  const sideEffects = async (tx: Prisma.TransactionClient): Promise<void> => {
+    const events: OutboxEvent[] = [];
+    if (conversation) {
+      if (action !== 'WITHDRAW') {
+        await tx.message.updateMany({
+          where: { conversationId: conversation.id, type: 'OFFER_REQUEST', metadata: { contains: offer.id } },
+          data: { type: action === 'ACCEPT' ? 'OFFER_APPROVED' : 'OFFER_REJECTED' },
+        });
+      }
+      const text = await tx.message.create({
+        data: { content: resolutionText, type: 'TEXT', senderId: actorId, conversationId: conversation.id },
+        select: { id: true },
+      });
+      await tx.conversation.update({ where: { id: conversation.id }, data: { updatedAt: new Date() } });
+      events.push({ type: 'EMIT_MESSAGE', payload: { messageId: text.id } });
+    }
+    events.push({ type: 'EMIT_NEGOTIATION', payload: { negotiationId: negotiation.id, userIds: participantIds } });
+    events.push(...notifyEvents(participantIds.filter((id) => id !== actorId), notificationTitle, `${resolutionText} ("${listing.name}")`, 'INFO'));
+    await enqueue(tx, events);
+  };
+
   try {
     if (action === 'ACCEPT') {
-      await acceptRound(offer, negotiation, listing);
-      const effect =
-        negotiation.operationType === 'SALE'
-          ? ' O imóvel foi marcado como vendido.'
-          : negotiation.operationType === 'DAILY_RENT'
-            ? ' A reserva foi confirmada com esse valor.'
-            : ' O imóvel foi marcado como alugado.';
-      resolutionText = `✅ ${actor.name} aceitou a proposta de ${valueText}.${effect}`;
-      notificationTitle = 'Proposta aceita! 🎉';
+      await acceptRound(offer, negotiation, listing, actorId, sideEffects);
     } else {
       const nextStatus = action === 'REJECT' ? 'REJECTED' : 'WITHDRAWN';
       await prisma.$transaction(async (tx) => {
         const updated = await tx.offer.updateMany({ where: { id: offer.id, status: 'PENDING' }, data: { status: nextStatus } });
         if (updated.count === 0) throw new Error('STALE');
         await tx.negotiation.update({ where: { id: negotiation.id }, data: { status: 'CLOSED' } });
+        await sideEffects(tx);
       });
-      resolutionText =
-        action === 'REJECT'
-          ? `❌ ${actor.name} recusou a proposta de ${valueText}.`
-          : `↩️ ${actor.name} retirou a proposta de ${valueText}.`;
-      notificationTitle = action === 'REJECT' ? 'Proposta recusada' : 'Proposta retirada';
     }
   } catch (error) {
     if (error instanceof Error && error.message === 'STALE') return fail(409, 'Esta proposta não está mais pendente.');
@@ -495,27 +585,19 @@ export async function respondToRound({
       return fail(400, 'O período desta reserva já passou — a solicitação expirou.');
     }
     if (error instanceof Error && error.message === 'ALREADY_SOLD') {
-      return fail(400, listing.status === 'RENTED' ? 'Este imóvel já foi alugado.' : 'Este imóvel já foi vendido.');
+      return fail(409, 'O fechamento deste imóvel já foi registrado em outra negociação.');
+    }
+    if (error instanceof Error && error.message === 'NOT_AVAILABLE') {
+      return fail(409, 'Este anúncio não está disponível para negociação.');
+    }
+    if (error instanceof Error && error.message === 'AGREEMENT_IN_FORCE') {
+      return fail(409, 'Já existe um valor acordado com outro interessado neste imóvel. Registre o fechamento ou desfaça aquele acordo antes de aceitar outro.');
     }
     throw error;
   }
+  kickOutbox();
 
-  if (conversation) {
-    // Cards do fluxo antigo (OFFER_REQUEST) ligados a esta Offer passam a mostrar o desfecho.
-    if (action !== 'WITHDRAW') {
-      await prisma.message.updateMany({
-        where: { conversationId: conversation.id, type: 'OFFER_REQUEST', metadata: { contains: offer.id } },
-        data: { type: action === 'ACCEPT' ? 'OFFER_APPROVED' : 'OFFER_REJECTED' },
-      });
-    }
-    await postSystemText(conversation.id, actorId, resolutionText, participantIds);
-  }
-
-  const snapshot = await loadSnapshot(negotiation.id);
-  emitToParticipants(participantIds, 'negotiationUpdated', snapshot);
-  await notifyOthers(participantIds, actorId, notificationTitle, `${resolutionText} ("${listing.name}")`);
-
-  return { status: 200, body: snapshot };
+  return { status: 200, body: await loadSnapshot(negotiation.id) };
 }
 
 type OfferRow = { id: string; value: number };
@@ -528,36 +610,48 @@ type NegotiationRow = {
   booking: { id: string; status: string; startDate: Date; endDate: Date } | null;
 };
 type ListingRow = { id: string; status: string };
+type SideEffects = (tx: Prisma.TransactionClient) => Promise<void>;
 
-async function acceptRound(offer: OfferRow, negotiation: NegotiationRow, listing: ListingRow): Promise<void> {
+/**
+ * Aceite de uma rodada.
+ * - Venda e locação mensal: registra o VALOR ACORDADO. Não marca vendido/alugado, não cancela as
+ *   outras propostas e não leva a oportunidade a Ganho — isso só acontece no fechamento
+ *   registrado (registerDealClosure). Um acordo vigente por imóvel.
+ * - Diária: confirma a reserva com o valor (mesma checagem de conflito da aprovação).
+ */
+async function acceptRound(offer: OfferRow, negotiation: NegotiationRow, listing: ListingRow, actorId: string, sideEffects: SideEffects): Promise<void> {
   const markAccepted = async (tx: Prisma.TransactionClient) => {
     const updated = await tx.offer.updateMany({ where: { id: offer.id, status: 'PENDING' }, data: { status: 'ACCEPTED' } });
     if (updated.count === 0) throw new Error('STALE');
-    await tx.negotiation.update({ where: { id: negotiation.id }, data: { status: 'AGREED', agreedValue: offer.value } });
+    await tx.negotiation.update({ where: { id: negotiation.id }, data: { status: 'AGREED', agreedValue: offer.value, agreedAt: new Date() } });
+    await tx.negotiationEvent.create({ data: { negotiationId: negotiation.id, type: 'AGREED', actorId, value: offer.value } });
   };
 
-  if (negotiation.operationType === 'SALE' || negotiation.operationType === 'MONTHLY_RENT') {
-    const closedStatus = negotiation.operationType === 'SALE' ? 'SOLD' : 'RENTED';
+  if (DEAL_OPERATIONS.has(negotiation.operationType)) {
     await prisma.$transaction(async (tx) => {
       const current = await tx.listing.findUniqueOrThrow({ where: { id: listing.id }, select: { status: true } });
       if (current.status === 'SOLD' || current.status === 'RENTED') throw new Error('ALREADY_SOLD');
+      if (current.status !== 'APPROVED') throw new Error('NOT_AVAILABLE');
+      const inForce = await tx.negotiation.count({
+        where: { listingId: listing.id, id: { not: negotiation.id }, status: { in: ['AGREED', 'DEAL_CLOSED'] }, agreedAt: { not: null } },
+      });
+      if (inForce > 0) throw new Error('AGREEMENT_IN_FORCE');
       await markAccepted(tx);
-      // Vendido/alugado: some das telas públicas (só APPROVED aparece), então encerra as outras
-      // negociações do imóvel e cancela as rodadas pendentes delas.
-      await tx.offer.updateMany({
-        where: { listingId: listing.id, status: 'PENDING', id: { not: offer.id } },
-        data: { status: 'CANCELLED' },
-      });
-      await tx.negotiation.updateMany({
-        where: { listingId: listing.id, status: 'OPEN', id: { not: negotiation.id } },
-        data: { status: 'CLOSED' },
-      });
-      await tx.listing.update({ where: { id: listing.id }, data: { status: closedStatus } });
+      await sideEffects(tx);
     });
-  } else if (negotiation.operationType === 'DAILY_RENT') {
+    if (negotiation.leadId) {
+      try {
+        await advanceLeadBySystem(negotiation.leadId, 'NEGOTIATION', 'valor acordado no chat');
+      } catch (err) {
+        console.error('Falha ao avançar o Lead após acordo de valor:', err);
+      }
+    }
+    return;
+  }
+
+  if (negotiation.operationType === 'DAILY_RENT') {
     const booking = negotiation.booking;
     if (!booking) throw new Error('BOOKING_NOT_PENDING');
-    // Serializable, igual à criação da reserva: checagem de conflito + confirmação atômicas.
     await prisma.$transaction(async (tx) => {
       const current = await tx.booking.findUniqueOrThrow({ where: { id: booking.id } });
       if (current.status !== 'PENDING') throw new Error('BOOKING_NOT_PENDING');
@@ -572,37 +666,181 @@ async function acceptRound(offer: OfferRow, negotiation: NegotiationRow, listing
       });
       if (overlapping > 0) throw new Error('OVERLAP');
       await markAccepted(tx);
-      await tx.booking.update({ where: { id: booking.id }, data: { status: 'CONFIRMED', discountedPrice: offer.value } });
-    }, { isolationLevel: 'Serializable' });
+      await tx.booking.update({ where: { id: booking.id }, data: { status: 'CONFIRMED', discountedPrice: offer.value, confirmedAt: new Date() } });
 
-    if (negotiation.conversationId) {
-      await prisma.message.updateMany({
-        where: { conversationId: negotiation.conversationId, type: 'BOOKING_REQUEST', metadata: { contains: booking.id } },
-        data: { type: 'BOOKING_APPROVED' },
-      });
-      const updatedMessages = await prisma.message.findMany({
-        where: { conversationId: negotiation.conversationId, type: 'BOOKING_APPROVED', metadata: { contains: booking.id } },
-        select: { id: true, type: true, conversationId: true },
-      });
-      const conversation = await prisma.conversation.findUnique({
-        where: { id: negotiation.conversationId },
-        include: { participants: { select: { id: true } } },
-      });
-      for (const m of updatedMessages) {
-        emitToParticipants(conversation?.participants.map((p) => p.id) ?? [], 'messageUpdated', m);
+      if (negotiation.conversationId) {
+        await tx.message.updateMany({
+          where: { conversationId: negotiation.conversationId, type: 'BOOKING_REQUEST', metadata: { contains: booking.id } },
+          data: { type: 'BOOKING_APPROVED' },
+        });
+        const cards = await tx.message.findMany({
+          where: { conversationId: negotiation.conversationId, type: 'BOOKING_APPROVED', metadata: { contains: booking.id } },
+          select: { id: true, type: true, conversationId: true },
+        });
+        const conv = await tx.conversation.findUnique({
+          where: { id: negotiation.conversationId },
+          include: { participants: { select: { id: true } } },
+        });
+        const userIds = conv?.participants.map((p) => p.id) ?? [];
+        await enqueue(tx, cards.map((card) => ({ type: 'EMIT_EVENT' as const, payload: { userIds, event: 'messageUpdated', data: card } })));
       }
-    }
+      await sideEffects(tx);
+    }, { isolationLevel: 'Serializable' });
   } else {
-    await prisma.$transaction(async (tx) => markAccepted(tx));
+    await prisma.$transaction(async (tx) => { await markAccepted(tx); await sideEffects(tx); });
   }
 
-  // Aceite fecha o negócio nas três modalidades (venda → SOLD, mensal → RENTED, diária → reserva
-  // confirmada): o marco de Ganho é o aceite registrado no produto.
+  // Diária: a reserva confirmada é o marco de Ganho da oportunidade.
   if (negotiation.leadId) {
     try {
-      await advanceLeadBySystem(negotiation.leadId, 'WON', 'negociação aceita no chat');
+      await advanceLeadBySystem(negotiation.leadId, 'WON', 'reserva confirmada com valor negociado');
     } catch (err) {
       console.error('Falha ao mover o Lead pra WON após aceite de negociação:', err);
     }
   }
+}
+
+// ─── Fechamento registrado / acordo desfeito ─────────────────────────────────────────────────
+
+/**
+ * Registra o FECHAMENTO de um acordo (venda ou locação mensal) — só o lado do anúncio. Só aqui o
+ * imóvel sai da oferta (vendido/alugado), as outras negociações são encerradas e a oportunidade
+ * vai a Ganho. Também vale para confirmar um acordo legado (anterior a esta versão).
+ */
+export async function registerDealClosure({
+  actorId, negotiationId, note,
+}: { actorId: string; negotiationId: string; note?: string | null | undefined }): Promise<Result> {
+  const negotiation = await prisma.negotiation.findUnique({
+    where: { id: negotiationId },
+    include: { listing: true, conversation: { include: { participants: { select: { id: true } } } } },
+  });
+  if (!negotiation) return fail(404, 'Negociação não encontrada.');
+  if (!DEAL_OPERATIONS.has(negotiation.operationType)) return fail(400, 'Fechamento se aplica a venda e locação mensal.');
+  const side = await resolveSide(actorId, negotiation.customerId, negotiation.listing);
+  if (side !== 'LISTING') return fail(403, 'Só quem anuncia o imóvel registra o fechamento.');
+  if (negotiation.status !== 'AGREED') {
+    return fail(409, negotiation.status === 'DEAL_CLOSED' ? 'O fechamento já foi registrado.' : 'Não há valor acordado para fechar nesta negociação.');
+  }
+
+  const closedStatus = negotiation.operationType === 'SALE' ? 'SOLD' : 'RENTED';
+  const participantIds = negotiation.conversation?.participants.map((p) => p.id) ?? [negotiation.customerId, actorId];
+  const actor = await prisma.user.findUniqueOrThrow({ where: { id: actorId }, select: { name: true } });
+  const what = negotiation.operationType === 'SALE' ? 'da venda' : 'da locação';
+  const text = `🤝 ${actor.name} registrou o fechamento ${what} por ${formatBRL(negotiation.agreedValue ?? 0)}${negotiation.operationType === 'MONTHLY_RENT' ? '/mês' : ''}.${note?.trim() ? ` Observação: ${note.trim()}` : ''}`;
+
+  try {
+    await prisma.$transaction(async (tx) => {
+      const current = await tx.listing.findUniqueOrThrow({ where: { id: negotiation.listingId }, select: { status: true } });
+      // Legado: o imóvel já pode estar como vendido/alugado por causa do aceite antigo.
+      if (current.status !== 'APPROVED' && current.status !== closedStatus) throw new Error('NOT_AVAILABLE');
+      const otherClosed = await tx.negotiation.count({ where: { listingId: negotiation.listingId, status: 'DEAL_CLOSED', id: { not: negotiationId } } });
+      if (otherClosed > 0) throw new Error('ALREADY_SOLD');
+
+      const updated = await tx.negotiation.updateMany({
+        where: { id: negotiationId, status: 'AGREED' },
+        data: { status: 'DEAL_CLOSED', dealClosedAt: new Date(), agreedAt: negotiation.agreedAt ?? negotiation.updatedAt },
+      });
+      if (updated.count === 0) throw new Error('STALE');
+      await tx.negotiationEvent.create({ data: { negotiationId, type: 'DEAL_CLOSED', actorId, value: negotiation.agreedValue, reason: note?.trim() || null } });
+      await tx.listing.update({ where: { id: negotiation.listingId }, data: { status: closedStatus } });
+
+      // Agora sim: o imóvel saiu da oferta — encerra as outras negociações e rodadas pendentes.
+      const others = await tx.negotiation.findMany({
+        where: { listingId: negotiation.listingId, status: { in: ['OPEN', 'AGREED'] }, id: { not: negotiationId } },
+        include: { conversation: { include: { participants: { select: { id: true } } } } },
+      });
+      await tx.offer.updateMany({ where: { listingId: negotiation.listingId, status: 'PENDING' }, data: { status: 'CANCELLED' } });
+      const events: OutboxEvent[] = [];
+      for (const other of others) {
+        await tx.negotiation.update({ where: { id: other.id }, data: { status: 'CLOSED' } });
+        events.push({ type: 'EMIT_NEGOTIATION', payload: { negotiationId: other.id, userIds: other.conversation?.participants.map((p) => p.id) ?? [] } });
+      }
+
+      if (negotiation.conversationId) {
+        const message = await tx.message.create({ data: { content: text, type: 'TEXT', senderId: actorId, conversationId: negotiation.conversationId }, select: { id: true } });
+        await tx.conversation.update({ where: { id: negotiation.conversationId }, data: { updatedAt: new Date() } });
+        events.push({ type: 'EMIT_MESSAGE', payload: { messageId: message.id } });
+      }
+      events.push({ type: 'EMIT_NEGOTIATION', payload: { negotiationId, userIds: participantIds } });
+      events.push(...notifyEvents(participantIds.filter((id) => id !== actorId), 'Fechamento registrado', `${text} ("${negotiation.listing.name}")`, 'INFO'));
+      await enqueue(tx, events);
+    });
+  } catch (error) {
+    if (error instanceof Error && error.message === 'STALE') return fail(409, 'A negociação mudou. Recarregue a conversa.');
+    if (error instanceof Error && error.message === 'ALREADY_SOLD') return fail(409, 'Outro fechamento já foi registrado para este imóvel.');
+    if (error instanceof Error && error.message === 'NOT_AVAILABLE') return fail(409, 'Este anúncio está arquivado ou indisponível. Reative-o antes de registrar o fechamento.');
+    throw error;
+  }
+  kickOutbox();
+
+  if (negotiation.leadId) {
+    try {
+      await advanceLeadBySystem(negotiation.leadId, 'WON', 'fechamento registrado');
+    } catch (err) {
+      console.error('Falha ao mover o Lead pra WON após fechamento:', err);
+    }
+  }
+  return { status: 200, body: await loadSnapshot(negotiationId) };
+}
+
+/**
+ * Desfaz um acordo ou um fechamento (documentação, vistoria, financiamento…) — qualquer uma das
+ * partes, com motivo obrigatório. A negociação é encerrada (histórico preservado) e a conversa
+ * pode abrir uma nova; se havia fechamento vigente, o imóvel volta a ficar disponível.
+ */
+export async function undoAgreement({
+  actorId, negotiationId, reason,
+}: { actorId: string; negotiationId: string; reason: string }): Promise<Result> {
+  if (!reason || reason.trim().length < 5) return fail(400, 'Informe o motivo (pelo menos 5 caracteres).');
+  const negotiation = await prisma.negotiation.findUnique({
+    where: { id: negotiationId },
+    include: { listing: true, conversation: { include: { participants: { select: { id: true } } } } },
+  });
+  if (!negotiation) return fail(404, 'Negociação não encontrada.');
+  if (!DEAL_OPERATIONS.has(negotiation.operationType)) return fail(400, 'Só acordos de venda e locação mensal podem ser desfeitos aqui.');
+  const side = await resolveSide(actorId, negotiation.customerId, negotiation.listing);
+  if (!side) return fail(403, 'Sem permissão.');
+  if (negotiation.status !== 'AGREED' && negotiation.status !== 'DEAL_CLOSED') return fail(409, 'Não há acordo vigente nesta negociação.');
+
+  const wasClosed = negotiation.status === 'DEAL_CLOSED';
+  const legacySold = negotiation.status === 'AGREED' && !negotiation.agreedAt;
+  const closedStatus = negotiation.operationType === 'SALE' ? 'SOLD' : 'RENTED';
+  const participantIds = negotiation.conversation?.participants.map((p) => p.id) ?? [negotiation.customerId, actorId];
+  const actor = await prisma.user.findUniqueOrThrow({ where: { id: actorId }, select: { name: true } });
+  const text = `↩️ ${actor.name} desfez ${wasClosed ? 'o fechamento' : 'o acordo'} de ${formatBRL(negotiation.agreedValue ?? 0)}${negotiation.operationType === 'MONTHLY_RENT' ? '/mês' : ''}. Motivo: ${reason.trim()}`;
+
+  await prisma.$transaction(async (tx) => {
+    const updated = await tx.negotiation.updateMany({
+      where: { id: negotiationId, status: negotiation.status },
+      data: { status: 'CLOSED' },
+    });
+    if (updated.count === 0) return;
+    await tx.negotiationEvent.create({ data: { negotiationId, type: 'UNDONE', actorId, value: negotiation.agreedValue, reason: reason.trim() } });
+    // Só um fechamento vigente tira o imóvel da oferta: desfeito, volta a ficar disponível.
+    if ((wasClosed || legacySold) && negotiation.listing.status === closedStatus) {
+      await tx.listing.update({ where: { id: negotiation.listingId }, data: { status: 'APPROVED' } });
+    }
+    const events: OutboxEvent[] = [];
+    if (negotiation.conversationId) {
+      const message = await tx.message.create({ data: { content: text, type: 'TEXT', senderId: actorId, conversationId: negotiation.conversationId }, select: { id: true } });
+      await tx.conversation.update({ where: { id: negotiation.conversationId }, data: { updatedAt: new Date() } });
+      events.push({ type: 'EMIT_MESSAGE', payload: { messageId: message.id } });
+    }
+    events.push({ type: 'EMIT_NEGOTIATION', payload: { negotiationId, userIds: participantIds } });
+    events.push(...notifyEvents(participantIds.filter((id) => id !== actorId), wasClosed ? 'Fechamento desfeito' : 'Acordo desfeito', `${text} ("${negotiation.listing.name}")`, 'INFO'));
+    await enqueue(tx, events);
+  });
+  kickOutbox();
+
+  if (negotiation.leadId) {
+    try {
+      await transitionLead({
+        leadId: negotiation.leadId, to: 'NEGOTIATION', actorMemberId: null, expectedStatus: 'WON', reopen: true,
+        note: `automático: ${wasClosed ? 'fechamento' : 'acordo'} desfeito — ${reason.trim()}`,
+      });
+    } catch (err) {
+      console.error('Falha ao reabrir o Lead após desfazer acordo:', err);
+    }
+  }
+  return { status: 200, body: await loadSnapshot(negotiationId) };
 }

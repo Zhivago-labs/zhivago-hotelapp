@@ -7,24 +7,30 @@ import { effectiveBookingPrice, bookingPhase } from '../lib/bookings.js';
 import { myListingsWhere } from './listings.controller.js';
 import { catalogListing } from '../lib/catalog-listing.js';
 
+/**
+ * "Propostas e acordos" do cliente (venda e locação mensal). Aceitar um valor NÃO é compra
+ * confirmada: cada item traz o estágio — valor acordado, fechamento registrado, negócio desfeito
+ * ou legado a revisar (acordo anterior à separação aceite × fechamento, sem data de acordo).
+ */
 export async function getMyPurchases(request: FastifyRequest, reply: FastifyReply): Promise<void> {
   const { id: userId } = request.user as { id: string };
   try {
-    const purchases = await prisma.negotiation.findMany({
+    const deals = await prisma.negotiation.findMany({
       where: {
         customerId: userId,
-        operationType: 'SALE',
-        status: 'AGREED',
+        operationType: { in: ['SALE', 'MONTHLY_RENT'] },
+        status: { in: ['AGREED', 'DEAL_CLOSED', 'CLOSED'] },
         offers: { some: { buyerId: userId, status: 'ACCEPTED' } },
       },
       orderBy: { updatedAt: 'desc' },
       select: {
-        id: true, conversationId: true, updatedAt: true,
+        id: true, conversationId: true, updatedAt: true, operationType: true, status: true, agreedAt: true, dealClosedAt: true,
         offers: {
           where: { buyerId: userId, status: 'ACCEPTED' },
           orderBy: { createdAt: 'desc' }, take: 1,
           select: { value: true, paymentMethod: true },
         },
+        events: { where: { type: 'UNDONE' }, orderBy: { createdAt: 'desc' }, take: 1, select: { reason: true, createdAt: true } },
         listing: { select: {
           id: true, name: true, location: true, type: true,
           bedrooms: true, bathrooms: true, parking: true,
@@ -32,15 +38,29 @@ export async function getMyPurchases(request: FastifyRequest, reply: FastifyRepl
         } },
       },
     });
-    return reply.send(purchases.flatMap(({ offers, listing, updatedAt, ...purchase }) => {
+    return reply.send(deals.flatMap(({ offers, listing, updatedAt, events, status, agreedAt, dealClosedAt, ...deal }) => {
       const accepted = offers[0];
       if (!accepted) return [];
+      const undone = events[0];
+      if (status === 'CLOSED' && !undone) return [];
+      const stage = status === 'DEAL_CLOSED' ? 'DEAL_CLOSED' : status === 'CLOSED' ? 'UNDONE' : agreedAt ? 'AGREED' : 'LEGACY';
       const { images, ...property } = listing;
-      return [{ ...purchase, confirmedAt: updatedAt.toISOString(), ...accepted, listing: { ...property, image: images[0]?.url ?? null } }];
+      return [{
+        ...deal,
+        stage,
+        // Compatibilidade: data do acordo (legado: última atualização da negociação).
+        confirmedAt: (agreedAt ?? updatedAt).toISOString(),
+        agreedAt: (agreedAt ?? updatedAt).toISOString(),
+        dealClosedAt: dealClosedAt?.toISOString() ?? null,
+        undoneAt: undone?.createdAt.toISOString() ?? null,
+        undoneReason: undone?.reason ?? null,
+        ...accepted,
+        listing: { ...property, image: images[0]?.url ?? null },
+      }];
     }));
   } catch (error) {
-    request.log.error(error, 'Erro ao buscar compras');
-    return reply.status(500).send({ error: 'Não foi possível carregar seus imóveis comprados.' });
+    request.log.error(error, 'Erro ao buscar propostas e acordos');
+    return reply.status(500).send({ error: 'Não foi possível carregar suas propostas e acordos.' });
   }
 }
 

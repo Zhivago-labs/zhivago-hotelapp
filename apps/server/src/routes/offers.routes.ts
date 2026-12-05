@@ -7,6 +7,8 @@ import {
   acceptOffer,
   rejectOffer,
   withdrawOffer,
+  closeDeal,
+  undoDeal,
 } from '../controllers/offers.controller.js';
 
 export async function offersRoutes(app: FastifyInstance): Promise<void> {
@@ -15,6 +17,9 @@ export async function offersRoutes(app: FastifyInstance): Promise<void> {
   app.post('/conversations/:id/negotiations/rounds', { preHandler: [authenticate] }, createNegotiationRound);
   app.patch('/offers/:id/accept', { preHandler: [authenticate] }, acceptOffer);
   app.patch('/offers/:id/withdraw', { preHandler: [authenticate] }, withdrawOffer);
+  // Acordo × fechamento: aceitar valor não encerra o negócio; fechar e desfazer são explícitos.
+  app.post('/negotiations/:id/close', { preHandler: [authenticate] }, closeDeal);
+  app.post('/negotiations/:id/undo', { preHandler: [authenticate] }, undoDeal);
 
   // Fluxo antigo (app mobile) — mesmas regras, via proposeRound/respondToRound.
   app.post('/listings/:id/offers', { preHandler: [authenticate] }, createOffer);

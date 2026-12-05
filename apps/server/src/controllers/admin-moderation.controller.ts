@@ -3,79 +3,43 @@ import { z } from 'zod';
 import { prisma } from '../lib/prisma.js';
 import { sendNotification } from '../services/notification.service.js';
 import { logAdminAction } from '../lib/admin-log.js';
-import { effectiveBookingPrice } from '../lib/bookings.js';
+import { computeCommercialMetrics } from '../lib/commercial-metrics.js';
+import { cancelBookingCore } from './bookings.controller.js';
 
 function adminId(request: FastifyRequest): string {
   return (request.user as { id: string }).id;
 }
 
-// ─── RECEITA (GMV — volume transacionado pela plataforma) ────────────────────
-// Não existe comissão/taxa de plataforma no sistema hoje — o "lucro" aqui é o volume
-// transacionado (quanto passou pela plataforma), não lucro líquido de verdade.
-// Aluguel: preço da listing × noites da reserva CONFIRMED (ou preço cheio se for ciclo "mês").
-// Venda: valor da proposta ACCEPTED (já é o preço final negociado).
-
-function bookingRevenue(price: number, billingCycle: string | null, startDate: Date, endDate: Date): number {
-  if (billingCycle === 'mês') return price;
-  const nights = Math.max(1, Math.round((endDate.getTime() - startDate.getTime()) / 86_400_000));
-  return price * nights;
-}
+// ─── FINANCEIRO (valores acordados e fechamentos registrados) ────────────────
+// Cálculo canônico em lib/commercial-metrics.ts — centavos, unidade e data do evento, sem
+// multiplicar de novo um total já calculado. Não é receita da plataforma (não há cobrança).
 
 export async function getRevenueStats(
   _request: FastifyRequest,
   reply: FastifyReply
 ): Promise<void> {
-  const sixMonthsAgo = new Date();
-  sixMonthsAgo.setMonth(sixMonthsAgo.getMonth() - 6);
+  const from = new Date();
+  from.setMonth(from.getMonth() - 6);
+  from.setDate(1);
+  from.setHours(0, 0, 0, 0);
 
-  const [confirmedBookings, acceptedOffers] = await Promise.all([
+  const [bookings, negotiations] = await Promise.all([
     prisma.booking.findMany({
-      where: { status: 'CONFIRMED', createdAt: { gte: sixMonthsAgo } },
-      select: {
-        createdAt: true,
-        startDate: true,
-        endDate: true,
-        price: true,
-        discountedPrice: true,
-        listing: { select: { price: true, billingCycle: true } },
-      },
+      // Confirmadas: pela data de confirmação; reservas antigas sem a data caem na de criação.
+      where: { status: 'CONFIRMED', OR: [{ confirmedAt: { gte: from } }, { confirmedAt: null, createdAt: { gte: from } }] },
+      select: { status: true, createdAt: true, confirmedAt: true, price: true, total: true, discountedPrice: true, nights: true },
     }),
-    prisma.offer.findMany({
+    prisma.negotiation.findMany({
       where: {
-        status: 'ACCEPTED',
-        createdAt: { gte: sixMonthsAgo },
-        negotiation: { operationType: 'SALE' },
+        operationType: { in: ['SALE', 'MONTHLY_RENT'] },
+        status: { in: ['AGREED', 'DEAL_CLOSED'] },
+        OR: [{ agreedAt: { gte: from } }, { agreedAt: null, updatedAt: { gte: from } }, { dealClosedAt: { gte: from } }],
       },
-      select: { createdAt: true, value: true },
+      select: { operationType: true, status: true, agreedValue: true, agreedAt: true, dealClosedAt: true, updatedAt: true },
     }),
   ]);
 
-  const monthly: Record<string, { rental: number; sales: number }> = {};
-  let totalRentalRevenue = 0;
-  let totalSalesRevenue = 0;
-
-  for (const booking of confirmedBookings) {
-    const price = effectiveBookingPrice(booking, booking.listing.price);
-    const value = bookingRevenue(price, booking.listing.billingCycle, booking.startDate, booking.endDate);
-    totalRentalRevenue += value;
-    const month = booking.createdAt.toISOString().slice(0, 7);
-    monthly[month] ??= { rental: 0, sales: 0 };
-    monthly[month]!.rental += value;
-  }
-
-  for (const offer of acceptedOffers) {
-    totalSalesRevenue += offer.value;
-    const month = offer.createdAt.toISOString().slice(0, 7);
-    monthly[month] ??= { rental: 0, sales: 0 };
-    monthly[month]!.sales += offer.value;
-  }
-
-  return reply.send({
-    totalRentalRevenue,
-    totalSalesRevenue,
-    totalRevenue: totalRentalRevenue + totalSalesRevenue,
-    monthly,
-  });
+  return reply.send(computeCommercialMetrics(bookings, negotiations, from));
 }
 
 // ─── RESERVAS (visão do admin) ────────────────────────────────────────────────
@@ -120,24 +84,11 @@ export async function forceCancelBooking(
   const parsed = schema.safeParse(request.body);
   if (!parsed.success) return reply.status(400).send({ error: parsed.error.errors });
 
-  const booking = await prisma.booking.findUnique({ where: { id } });
-  if (!booking) return reply.status(404).send({ error: 'Reserva não encontrada.' });
-
-  if (booking.status === 'CANCELLED' || booking.status === 'REJECTED') {
-    return reply.status(409).send({ error: 'Esta reserva já está cancelada/rejeitada.' });
-  }
-
-  const updated = await prisma.booking.update({
-    where: { id },
-    data: { status: 'CANCELLED' },
-  });
-
-  await sendNotification({
-    userId: booking.userId,
-    title: 'Reserva Cancelada',
-    message: `Sua reserva foi cancelada pela administração. Motivo: ${parsed.data.reason}`,
-    type: 'BOOKING',
-  });
+  // Mesmo núcleo do cancelamento de hóspede/anfitrião (lib/booking-policy + cancelBookingCore):
+  // estadia finalizada protegida, negociação vinculada encerrada, registro no chat e na reserva.
+  const { status, body } = await cancelBookingCore({ bookingId: id, actorId: adminId(request), actor: 'ADMIN', reason: parsed.data.reason });
+  if (status !== 200) return reply.status(status).send(body);
+  const updated = body;
 
   await logAdminAction({
     adminId: adminId(request),
