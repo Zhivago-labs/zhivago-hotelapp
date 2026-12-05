@@ -410,6 +410,8 @@ export async function cancelBookingCore({
       data: { status: 'CANCELLED', cancelledAt: new Date(), cancelledById: actorId, cancelReason: reason?.trim() || null },
     });
     if (result.count === 0) return null;
+    // Proposta de alteração em aberto deixa de fazer sentido.
+    await tx.bookingChange.updateMany({ where: { bookingId, status: 'PENDING' }, data: { status: 'CANCELLED', decidedAt: new Date() } });
 
     const conversation = await findGuestConversation(tx, booking.listingId, booking.userId);
     const others = role === 'GUEST'

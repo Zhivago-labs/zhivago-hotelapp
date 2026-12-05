@@ -270,7 +270,7 @@ export async function getWorkspaceBookings(request: FastifyRequest, reply: Fasti
   };
   const [total, bookings] = await prisma.$transaction([
     prisma.booking.count({ where }), prisma.booking.findMany({ where, skip: (page - 1) * 20, take: 20, orderBy: { startDate: 'desc' },
-      include: { listing: { select: { id: true, name: true, price: true, images: { take: 1, orderBy: { order: 'asc' } } } }, user: { select: { name: true, avatar: true, email: true, phone: true } } } }),
+      include: { listing: { select: { id: true, name: true, price: true, images: { take: 1, orderBy: { order: 'asc' } } } }, user: { select: { name: true, avatar: true, email: true, phone: true } }, changes: { where: { status: 'PENDING' }, take: 1 } } }),
   ]);
-  return reply.send({ total, page, totalPages: Math.max(1, Math.ceil(total / 20)), bookings: bookings.map(booking => ({ ...booking, price: booking.price ?? booking.listing.price, listing: { ...booking.listing, image: booking.listing.images[0]?.url ?? null } })) });
+  return reply.send({ total, page, totalPages: Math.max(1, Math.ceil(total / 20)), bookings: bookings.map(({ changes, ...booking }) => ({ ...booking, pendingChange: changes[0] ?? null, price: booking.price ?? booking.listing.price, listing: { ...booking.listing, image: booking.listing.images[0]?.url ?? null } })) });
 }

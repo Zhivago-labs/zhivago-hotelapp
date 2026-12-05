@@ -320,12 +320,14 @@ export async function getMyBookings(
           }
         },
         review: { select: { id: true, rating: true } },
+        changes: { where: { status: 'PENDING' }, take: 1 },
       },
       orderBy: { startDate: 'desc' }
     });
 
-    const withCoverImage = bookings.map(({ review, ...booking }) => ({
+    const withCoverImage = bookings.map(({ review, changes, ...booking }) => ({
       ...booking,
+      pendingChange: changes[0] ?? null,
       // FINISHED/EXPIRED dependem da data — calculados aqui pra todas as telas usarem a mesma regra.
       phase: bookingPhase(booking),
       review,
@@ -422,14 +424,16 @@ export async function getReceivedBookings(
           },
           user: {
             select: { name: true, avatar: true }
-          }
+          },
+          changes: { where: { status: 'PENDING' }, take: 1 },
         },
         orderBy: { startDate: 'desc' }
       })
     ]);
 
-    const bookingsWithCoverImage = bookings.map((booking) => ({
+    const bookingsWithCoverImage = bookings.map(({ changes, ...booking }) => ({
       ...booking,
+      pendingChange: changes[0] ?? null,
       phase: bookingPhase(booking),
       // Preço travado da reserva (não o efetivo com desconto) — o dono precisa ver o valor base
       // pra gerenciar o desconto pontual a partir dele, não já com o desconto aplicado.

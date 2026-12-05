@@ -291,6 +291,7 @@ model Booking {
   lead   Lead?   @relation(fields: [leadId], references: [id], onDelete: SetNull)
 
   negotiations Negotiation[]
+  changes      BookingChange[]
   review       Review?
 
   @@unique([userId, clientRequestId])
@@ -871,6 +872,33 @@ model Negotiation {
   @@index([conversationId])
   @@index([customerId])
   @@index([leadId])
+}
+
+// Alteração de reserva JÁ CONFIRMADA (datas e/ou valor): um lado propõe, só vale depois que o
+// outro aceita. Guarda o antes e o depois — o histórico da reserva. No máximo uma PENDING por
+// reserva (índice único parcial na migration). Aceite reconfere a disponibilidade do novo período.
+model BookingChange {
+  id        String  @id @default(uuid())
+  bookingId String
+  booking   Booking @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+
+  proposedById   String
+  proposedBySide String // "GUEST" | "LISTING"
+  status         String @default("PENDING") // "PENDING" | "ACCEPTED" | "REJECTED" | "WITHDRAWN" | "CANCELLED"
+
+  fromStartDate DateTime
+  fromEndDate   DateTime
+  fromTotal     Float?
+  toStartDate   DateTime
+  toEndDate     DateTime
+  toTotal       Float
+  reason        String?
+
+  decidedById String?
+  decidedAt   DateTime?
+  createdAt   DateTime  @default(now())
+
+  @@index([bookingId, createdAt])
 }
 
 // Histórico dos marcos comerciais de uma negociação: quem, quando, valor e motivo.
