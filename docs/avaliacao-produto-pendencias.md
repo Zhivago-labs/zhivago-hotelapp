@@ -1,6 +1,6 @@
 # Avaliação de produto — o que falta (continuidade)
 
-**Atualizado em 05/12/2026 (2ª rodada: itens marcados "local, não publicado" ainda precisam de commit + deploy).** Referência: [`avaliacao-produto-arquitetura-zhivago.md`](avaliacao-produto-arquitetura-zhivago.md).
+**Atualizado em 05/12/2026 (2ª rodada publicada: servidor `d27b906`).** Referência: [`avaliacao-produto-arquitetura-zhivago.md`](avaliacao-produto-arquitetura-zhivago.md).
 
 A **primeira entrega** (P0.1–P0.6) está no ar desde 05/12/2026: servidor `6a1848f` (hotelapp) e site `4bc8e81` (zhivago-web).
 Este arquivo lista o que ficou parcial e o que ainda não começou, na ordem sugerida pelo próprio documento.
@@ -33,7 +33,7 @@ Este arquivo lista o que ficou parcial e o que ainda não começou, na ordem sug
 
 ## 3. Parcial dentro dos P0 (ajustes pequenos)
 
-- [x] **P0.5 — lead antes da transação.** _Feito em 05/12 (local, não publicado):_ `ensureLeadTx` em `lib/leads.ts`; `createBooking` grava lead, atribuição, reserva, conversa e card na mesma transação. Reserva recusada (ex.: período ocupado) não deixa mais lead para trás. Coberto em `tests/p0-first-delivery.db.ts`.
+- [x] **P0.5 — lead antes da transação.** _Feito e publicado em 05/12 (servidor `d27b906`):_ `ensureLeadTx` em `lib/leads.ts`; `createBooking` grava lead, atribuição, reserva, conversa e card na mesma transação. Reserva recusada (ex.: período ocupado) não deixa mais lead para trás. Coberto em `tests/p0-first-delivery.db.ts`.
 - [ ] **P0.6 — matriz de papéis completa.** Hoje os testes cobrem admin, cliente e ex-corretor. Falta um teste da matriz plataforma × imobiliária (OWNER, ADMIN, MANAGER, BROKER, ASSISTANT, INACTIVE) para leitura de conversa, publicação e moderação.
 - [ ] **P0.1 — CSV.** O documento sugeria suspender o CSV até recalcular; ele foi recalculado e mantido. Conferir com o negócio se basta.
 - [ ] **P0.4 — alteração após confirmação.** Hoje o preço é simplesmente bloqueado depois da confirmação. O documento fala em "alteração registrada e concordância das partes": se for preciso, criar um fluxo de alteração de reserva confirmada (proposta + aceite das duas partes + histórico).
@@ -43,8 +43,8 @@ Este arquivo lista o que ficou parcial e o que ainda não começou, na ordem sug
 
 ## 4. Pendências encontradas durante a entrega (fora do documento)
 
-- [x] **Desconto maior que o preço.** Uma reserva em produção tem `discountedPrice` R$ 500.000 sobre total R$ 8.888 (parece dado de teste). O sistema aceita "desconto" acima do total: validar `discountedPrice <= total` em `setBookingDiscount` e decidir o que fazer com o registro. _Validação feita em 05/12 (local, não publicada):_ `discountProblem` em `lib/booking-policy.ts` exige valor com desconto **menor** que o total do pedido (testes unitários e de banco). **Falta decidir** o que fazer com o registro antigo de R$ 500.000. Obs.: o aceite de negociação no chat (`negotiations.ts`) grava o valor acordado sem essa trava, de propósito (as duas partes concordaram).
-- [x] **Limite de requisições.** `@fastify/rate-limit` com 100 req/min **por IP** (`apps/server/src/server.ts`). Como o site no Netlify chama a API de poucos IPs (SSR e server actions), usuários diferentes podem dividir o mesmo limite. Avaliar `keyGenerator` por usuário/token ou por `x-forwarded-for` confiável. _Feito em 05/12 (local, não publicado):_ achado mais grave que o previsto: sem `trustProxy`, o `req.ip` era o do **Caddy**, então **todos os usuários dividiam os mesmos 100 req/min**. Agora `trustProxy: 1` (IP real via Caddy) e chave por usuário com token verificado (`lib/rate-limit-key.ts`). Conferido com servidor real. Resta: visitantes sem login vindos do SSR do Netlify ainda contam pelo IP do Netlify.
+- [x] **Desconto maior que o preço.** Uma reserva em produção tem `discountedPrice` R$ 500.000 sobre total R$ 8.888 (parece dado de teste). O sistema aceita "desconto" acima do total: validar `discountedPrice <= total` em `setBookingDiscount` e decidir o que fazer com o registro. _Validação publicada em 05/12 (servidor `d27b906`):_ `discountProblem` em `lib/booking-policy.ts` exige valor com desconto **menor** que o total do pedido (testes unitários e de banco). **Falta decidir** o que fazer com o registro antigo de R$ 500.000. Obs.: o aceite de negociação no chat (`negotiations.ts`) grava o valor acordado sem essa trava, de propósito (as duas partes concordaram).
+- [x] **Limite de requisições.** `@fastify/rate-limit` com 100 req/min **por IP** (`apps/server/src/server.ts`). Como o site no Netlify chama a API de poucos IPs (SSR e server actions), usuários diferentes podem dividir o mesmo limite. Avaliar `keyGenerator` por usuário/token ou por `x-forwarded-for` confiável. _Feito e publicado em 05/12 (servidor `d27b906`):_ achado mais grave que o previsto: sem `trustProxy`, o `req.ip` era o do **Caddy**, então **todos os usuários dividiam os mesmos 100 req/min**. Agora `trustProxy: 1` (IP real via Caddy) e chave por usuário com token verificado (`lib/rate-limit-key.ts`). Conferido com servidor real. Resta: visitantes sem login vindos do SSR do Netlify ainda contam pelo IP do Netlify.
 - [ ] **Lint antigo no site.** 4 erros de ESLint pré-existentes (ex.: `HouseRules.tsx` linha ~135, `lib/actions/push.ts`). Não bloqueiam o build.
 
 ---
@@ -74,7 +74,7 @@ Ordem sugerida: primeiro o que o **piloto com imobiliárias** (seção 4, passo 
 - [ ] **Organizar a API em módulos** (catálogo, reservas, negociação, atendimento, moderação), com as regras chamadas igualmente por HTTP, Socket.IO e tarefas internas. Já começou: `booking-policy`, `listing-archive`, `commercial-metrics`, `outbox`.
 - [ ] **Homologação com testes de ponta a ponta** antes do deploy: sessão, calendário e operação de chat contra um ambiente separado (hoje os testes de integração rodam só no banco local).
 - [ ] **Ensaio de restauração** do banco e dos uploads a partir de uma cópia **fora da VPS** (hoje o backup fica na própria VPS em `deploy/vps/backups`).
-- [x] **Garantir que o build não "passe com zero testes".** _Feito em 05/12 (local, não publicado):_ o `Dockerfile` falha se o resumo do teste não mostrar `pass N` com N > 0 (reporter `spec` fixado no `npm test`). Conferido nos dois sentidos.
+- [x] **Garantir que o build não "passe com zero testes".** _Feito e publicado em 05/12 (servidor `d27b906`):_ o `Dockerfile` falha se o resumo do teste não mostrar `pass N` com N > 0 (reporter `spec` fixado no `npm test`). Conferido nos dois sentidos.
 
 ---
 
