@@ -2,6 +2,7 @@ import type { FastifyRequest, FastifyReply } from 'fastify';
 import { z } from 'zod';
 import type { Prisma } from '@prisma/client';
 import { prisma } from '../lib/prisma.js';
+import { validationIssues } from '../lib/validation.js';
 import { publicationIssues } from '../lib/listing-publication.js';
 import { sendNotification } from '../services/notification.service.js';
 import { logAdminAction } from '../lib/admin-log.js';
@@ -187,7 +188,7 @@ export async function updateUserStatus(
   });
 
   const parsed = schema.safeParse(request.body);
-  if (!parsed.success) return reply.status(400).send({ error: parsed.error.errors });
+  if (!parsed.success) return reply.status(400).send({ error: validationIssues(parsed.error) });
 
   const user = await prisma.user.findUnique({ where: { id } });
   if (!user) return reply.status(404).send({ error: 'Usuário não encontrado.' });
@@ -234,7 +235,7 @@ export async function updateUserRole(
   });
 
   const parsed = schema.safeParse(request.body);
-  if (!parsed.success) return reply.status(400).send({ error: parsed.error.errors });
+  if (!parsed.success) return reply.status(400).send({ error: validationIssues(parsed.error) });
 
   const user = await prisma.user.findUnique({ where: { id } });
   if (!user) return reply.status(404).send({ error: 'Usuário não encontrado.' });
@@ -283,7 +284,7 @@ export async function verifyUser(
   });
 
   const parsed = schema.safeParse(request.body);
-  if (!parsed.success) return reply.status(400).send({ error: parsed.error.errors });
+  if (!parsed.success) return reply.status(400).send({ error: validationIssues(parsed.error) });
 
   const user = await prisma.user.findUnique({ where: { id } });
   if (!user) return reply.status(404).send({ error: 'Usuário não encontrado.' });
@@ -362,7 +363,7 @@ export async function verifyOrganization(
   const schema = z.object({ verified: z.boolean() });
 
   const parsed = schema.safeParse(request.body);
-  if (!parsed.success) return reply.status(400).send({ error: parsed.error.errors });
+  if (!parsed.success) return reply.status(400).send({ error: validationIssues(parsed.error) });
 
   const organization = await prisma.organization.findUnique({ where: { id } });
   if (!organization) return reply.status(404).send({ error: 'Organização não encontrada.' });
@@ -502,7 +503,7 @@ export async function rejectListing(
   const schema = z.object({ reason: z.string().min(5) });
 
   const parsed = schema.safeParse(request.body);
-  if (!parsed.success) return reply.status(400).send({ error: parsed.error.errors });
+  if (!parsed.success) return reply.status(400).send({ error: validationIssues(parsed.error) });
 
   const listing = await prisma.listing.findUnique({ where: { id } });
   if (!listing) return reply.status(404).send({ error: 'Imóvel não encontrado.' });

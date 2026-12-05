@@ -1,6 +1,7 @@
 import type { FastifyRequest, FastifyReply } from 'fastify';
 import { z } from 'zod';
 import { prisma } from '../lib/prisma.js';
+import { validationIssues } from '../lib/validation.js';
 import { isStayFinished } from '../lib/bookings.js';
 
 type Eligibility = { canReview: boolean; bookingId: string | null; reason: string | null };
@@ -40,7 +41,7 @@ export async function createReview(request: FastifyRequest, reply: FastifyReply)
 
   const parsed = schema.safeParse(request.body);
   if (!parsed.success) {
-    return reply.status(400).send({ error: parsed.error.errors });
+    return reply.status(400).send({ error: validationIssues(parsed.error) });
   }
 
   const { rating, comment, bookingId } = parsed.data;

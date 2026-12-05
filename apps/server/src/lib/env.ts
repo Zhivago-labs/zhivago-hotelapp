@@ -1,3 +1,5 @@
+import './load-env.js';
+
 const isProduction = process.env['NODE_ENV'] === 'production';
 
 const rawJwtSecret = process.env['JWT_SECRET'];

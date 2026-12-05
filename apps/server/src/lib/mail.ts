@@ -1,8 +1,8 @@
-import nodemailer from 'nodemailer';
+import nodemailer, { type Mail } from 'nodemailer';
 import { WEB_URL } from './env.js';
 
 // Instância singleton do transportador Nodemailer para reaproveitar conexões TCP
-let transporter: nodemailer.Transporter | null = null;
+let transporter: Mail | null = null;
 
 async function getTransporter() {
   if (transporter) return transporter;

@@ -3,6 +3,7 @@ import bcrypt from 'bcryptjs';
 import { z } from 'zod';
 import sharp from 'sharp';
 import { prisma } from '../lib/prisma.js';
+import { validationIssues } from '../lib/validation.js';
 import { saveUpload } from '../lib/storage.js';
 import { isFirebaseEnabled, verifyFirebaseIdToken } from '../lib/firebase.js';
 
@@ -30,7 +31,7 @@ export async function register(
 
   const parsed = schema.safeParse(request.body);
   if (!parsed.success) {
-    return reply.status(400).send({ error: parsed.error.errors });
+    return reply.status(400).send({ error: validationIssues(parsed.error) });
   }
 
   const { name, email, password, phone, accountType, document, creci, companyName } = parsed.data;
@@ -93,7 +94,7 @@ export async function login(
 
   const parsed = schema.safeParse(request.body);
   if (!parsed.success) {
-    return reply.status(400).send({ error: parsed.error.errors });
+    return reply.status(400).send({ error: validationIssues(parsed.error) });
   }
 
   const { email, password } = parsed.data;
@@ -149,7 +150,7 @@ export async function firebaseLogin(
   const schema = z.object({ idToken: z.string().min(1) });
   const parsed = schema.safeParse(request.body);
   if (!parsed.success) {
-    return reply.status(400).send({ error: parsed.error.errors });
+    return reply.status(400).send({ error: validationIssues(parsed.error) });
   }
 
   let decoded: Awaited<ReturnType<typeof verifyFirebaseIdToken>>;
@@ -248,7 +249,7 @@ export async function completeOnboarding(
 
   const parsed = schema.safeParse(request.body);
   if (!parsed.success) {
-    return reply.status(400).send({ error: parsed.error.errors });
+    return reply.status(400).send({ error: validationIssues(parsed.error) });
   }
 
   const current = await prisma.user.findUnique({ where: { id }, select: { onboardingCompleted: true } });
@@ -345,7 +346,7 @@ export async function updateMe(
 
   const parsed = schema.safeParse(request.body);
   if (!parsed.success) {
-    return reply.status(400).send({ error: parsed.error.errors });
+    return reply.status(400).send({ error: validationIssues(parsed.error) });
   }
 
   const { creci, companyName, ...rest } = parsed.data;
@@ -433,7 +434,7 @@ export async function updatePassword(
 
   const parsed = schema.safeParse(request.body);
   if (!parsed.success) {
-    return reply.status(400).send({ error: parsed.error.errors });
+    return reply.status(400).send({ error: validationIssues(parsed.error) });
   }
 
   const { currentPassword, newPassword } = parsed.data;
@@ -477,7 +478,7 @@ export async function forgotPassword(
 
   const parsed = schema.safeParse(request.body);
   if (!parsed.success) {
-    return reply.status(400).send({ error: parsed.error.errors });
+    return reply.status(400).send({ error: validationIssues(parsed.error) });
   }
 
   const { email } = parsed.data;
@@ -531,7 +532,7 @@ export async function resetPassword(
 
   const parsed = schema.safeParse(request.body);
   if (!parsed.success) {
-    return reply.status(400).send({ error: parsed.error.errors });
+    return reply.status(400).send({ error: validationIssues(parsed.error) });
   }
 
   const { email, token, newPassword } = parsed.data;

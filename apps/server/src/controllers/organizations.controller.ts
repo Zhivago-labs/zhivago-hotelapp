@@ -1,6 +1,7 @@
 import type { FastifyRequest, FastifyReply } from 'fastify';
 import { z } from 'zod';
 import { prisma } from '../lib/prisma.js';
+import { validationIssues } from '../lib/validation.js';
 import { generateInviteToken, inviteExpiresAt, getMembership, logOrgAudit, type OrgRole } from '../lib/organizations.js';
 import { sendNotification } from '../services/notification.service.js';
 import { sendOrganizationInviteEmail } from '../lib/mail.js';
@@ -46,7 +47,7 @@ export async function createOrganization(
   });
 
   const parsed = schema.safeParse(request.body);
-  if (!parsed.success) return reply.status(400).send({ error: parsed.error.errors });
+  if (!parsed.success) return reply.status(400).send({ error: validationIssues(parsed.error) });
 
   const organization = await prisma.organization.create({
     data: {
@@ -149,7 +150,7 @@ export async function inviteMember(
     role: z.enum(INVITABLE_ROLES),
   });
   const parsed = schema.safeParse(request.body);
-  if (!parsed.success) return reply.status(400).send({ error: parsed.error.errors });
+  if (!parsed.success) return reply.status(400).send({ error: validationIssues(parsed.error) });
 
   const email = parsed.data.email.toLowerCase();
 
@@ -467,7 +468,7 @@ export async function updateLeadDistributionMode(
 
   const schema = z.object({ mode: z.enum(['MANUAL', 'ROUND_ROBIN']) });
   const parsed = schema.safeParse(request.body);
-  if (!parsed.success) return reply.status(400).send({ error: parsed.error.errors });
+  if (!parsed.success) return reply.status(400).send({ error: validationIssues(parsed.error) });
 
   const organization = await prisma.organization.update({
     where: { id: membership.organizationId },
@@ -496,7 +497,7 @@ export async function updateMemberReceiveLeads(
 
   const schema = z.object({ receiveLeads: z.boolean() });
   const parsed = schema.safeParse(request.body);
-  if (!parsed.success) return reply.status(400).send({ error: parsed.error.errors });
+  if (!parsed.success) return reply.status(400).send({ error: validationIssues(parsed.error) });
 
   const callerMembership = await getMembership(userId);
   if (!callerMembership || callerMembership.status !== 'ACTIVE') return reply.status(404).send({ error: 'Você não pertence a nenhuma organização.' });
@@ -800,7 +801,7 @@ export async function createOrganizationBuilding(request: FastifyRequest, reply:
 
   const schema = z.object({ name: z.string().trim().min(1), address: z.string().trim().optional() });
   const parsed = schema.safeParse(request.body);
-  if (!parsed.success) return reply.status(400).send({ error: parsed.error.errors });
+  if (!parsed.success) return reply.status(400).send({ error: validationIssues(parsed.error) });
 
   const building = await prisma.organizationBuilding.create({
     data: {
@@ -825,7 +826,7 @@ export async function updateOrganizationBuilding(request: FastifyRequest, reply:
 
   const schema = z.object({ name: z.string().trim().min(1).optional(), address: z.string().trim().nullable().optional() });
   const parsed = schema.safeParse(request.body);
-  if (!parsed.success) return reply.status(400).send({ error: parsed.error.errors });
+  if (!parsed.success) return reply.status(400).send({ error: validationIssues(parsed.error) });
 
   const updated = await prisma.organizationBuilding.update({
     where: { id },
@@ -864,7 +865,7 @@ export async function setBuildingLeadOwner(request: FastifyRequest, reply: Fasti
 
   const schema = z.object({ memberId: z.string().nullable() });
   const parsed = schema.safeParse(request.body);
-  if (!parsed.success) return reply.status(400).send({ error: parsed.error.errors });
+  if (!parsed.success) return reply.status(400).send({ error: validationIssues(parsed.error) });
 
   if (parsed.data.memberId) {
     const eligible = await isEligibleForBuildingRole(parsed.data.memberId, membership.organizationId);
@@ -900,7 +901,7 @@ export async function setBuildingBackup(request: FastifyRequest, reply: FastifyR
 
   const schema = z.object({ memberId: z.string().nullable() });
   const parsed = schema.safeParse(request.body);
-  if (!parsed.success) return reply.status(400).send({ error: parsed.error.errors });
+  if (!parsed.success) return reply.status(400).send({ error: validationIssues(parsed.error) });
 
   if (parsed.data.memberId) {
     const eligible = await isEligibleForBuildingRole(parsed.data.memberId, membership.organizationId);

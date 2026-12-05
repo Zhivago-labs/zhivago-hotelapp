@@ -2,6 +2,7 @@ import type { FastifyRequest, FastifyReply } from 'fastify';
 import { z } from 'zod';
 import type { Prisma } from '@prisma/client';
 import { prisma } from '../lib/prisma.js';
+import { validationIssues } from '../lib/validation.js';
 import { getMembership } from '../lib/organizations.js';
 import { workspaceMembership, workspaceLeadScope, WORKSPACE_READ_ALL } from '../lib/workspace.js';
 import { buildLeadWhere, leadFilterSchema } from '../lib/crm-query.js';
@@ -240,7 +241,7 @@ export async function assignLeadHandler(request: FastifyRequest, reply: FastifyR
       moveOpenWork: z.boolean().optional(),
     })
     .safeParse(request.body);
-  if (!parsed.success) return reply.status(400).send({ error: parsed.error.errors });
+  if (!parsed.success) return reply.status(400).send({ error: validationIssues(parsed.error) });
 
   const lead = await prisma.lead.findUnique({ where: { id: leadId } });
   if (!lead || lead.organizationId !== membership.organizationId) return reply.status(404).send({ error: 'Lead não encontrado.' });
@@ -338,7 +339,7 @@ export async function updateLeadStatusHandler(request: FastifyRequest, reply: Fa
       lostNote: z.string().trim().max(1000).optional(),
     })
     .safeParse(request.body);
-  if (!parsed.success) return reply.status(400).send({ error: parsed.error.errors });
+  if (!parsed.success) return reply.status(400).send({ error: validationIssues(parsed.error) });
 
   const lead = await prisma.lead.findUnique({ where: { id: leadId } });
   if (!lead) return reply.status(404).send({ error: 'Lead não encontrado.' });
@@ -367,7 +368,7 @@ export async function reopenLeadHandler(request: FastifyRequest, reply: FastifyR
   const parsed = z
     .object({ status: z.enum(OPEN_STATUSES).default('CONTACTED'), note: z.string().trim().max(500).optional() })
     .safeParse(request.body ?? {});
-  if (!parsed.success) return reply.status(400).send({ error: parsed.error.errors });
+  if (!parsed.success) return reply.status(400).send({ error: validationIssues(parsed.error) });
 
   const lead = await prisma.lead.findUnique({ where: { id: leadId } });
   if (!lead) return reply.status(404).send({ error: 'Lead não encontrado.' });
@@ -523,7 +524,7 @@ export async function registerLeadHandler(request: FastifyRequest, reply: Fastif
     })
     .refine((v) => v.email || v.phone, { message: 'Informe o e-mail ou o telefone do cliente.' })
     .safeParse(request.body);
-  if (!parsed.success) return reply.status(400).send({ error: parsed.error.errors[0]?.message ?? 'Dados inválidos.' });
+  if (!parsed.success) return reply.status(400).send({ error: parsed.error.issues[0]?.message ?? 'Dados inválidos.' });
   const data = parsed.data;
 
   const listing = await prisma.listing.findUnique({ where: { id: data.listingId }, select: { id: true, organizationId: true } });
@@ -595,7 +596,7 @@ export async function addTaskHandler(request: FastifyRequest, reply: FastifyRepl
   const parsed = z
     .object({ title: z.string().trim().min(1).max(200), dueAt: z.coerce.date().optional(), assigneeId: z.string().min(1).optional() })
     .safeParse(request.body);
-  if (!parsed.success) return reply.status(400).send({ error: parsed.error.errors });
+  if (!parsed.success) return reply.status(400).send({ error: validationIssues(parsed.error) });
 
   const lead = await prisma.lead.findUnique({ where: { id: leadId } });
   if (!lead) return reply.status(404).send({ error: 'Lead não encontrado.' });
@@ -623,7 +624,7 @@ export async function updateTaskHandler(request: FastifyRequest, reply: FastifyR
       assigneeId: z.string().min(1).nullable().optional(),
     })
     .safeParse(request.body);
-  if (!parsed.success) return reply.status(400).send({ error: parsed.error.errors });
+  if (!parsed.success) return reply.status(400).send({ error: validationIssues(parsed.error) });
 
   const task = await prisma.leadTask.findUnique({ where: { id: taskId }, include: { lead: true } });
   if (!task) return reply.status(404).send({ error: 'Tarefa não encontrada.' });
@@ -654,7 +655,7 @@ export async function addInteractionHandler(request: FastifyRequest, reply: Fast
   const parsed = z
     .object({ type: z.enum(INTERACTION_TYPES), content: z.string().trim().max(2000).optional(), outcome: z.enum(['CONTACT', 'ATTEMPT']).optional() })
     .safeParse(request.body);
-  if (!parsed.success) return reply.status(400).send({ error: parsed.error.errors });
+  if (!parsed.success) return reply.status(400).send({ error: validationIssues(parsed.error) });
 
   const lead = await prisma.lead.findUnique({ where: { id: leadId } });
   if (!lead) return reply.status(404).send({ error: 'Lead não encontrado.' });
@@ -671,7 +672,7 @@ export async function scheduleVisitHandler(request: FastifyRequest, reply: Fasti
   const { id: userId } = request.user as { id: string };
   const { id: leadId } = request.params as { id: string };
   const parsed = z.object({ scheduledAt: z.coerce.date(), notes: z.string().trim().max(1000).optional() }).safeParse(request.body);
-  if (!parsed.success) return reply.status(400).send({ error: parsed.error.errors });
+  if (!parsed.success) return reply.status(400).send({ error: validationIssues(parsed.error) });
 
   const lead = await prisma.lead.findUnique({ where: { id: leadId } });
   if (!lead) return reply.status(404).send({ error: 'Lead não encontrado.' });
@@ -692,7 +693,7 @@ export async function updateVisitStatusHandler(request: FastifyRequest, reply: F
   const { id: userId } = request.user as { id: string };
   const { id: visitId } = request.params as { id: string };
   const parsed = z.object({ status: z.enum(VISIT_STATUSES) }).safeParse(request.body);
-  if (!parsed.success) return reply.status(400).send({ error: parsed.error.errors });
+  if (!parsed.success) return reply.status(400).send({ error: validationIssues(parsed.error) });
 
   const visit = await prisma.visit.findUnique({ where: { id: visitId }, include: { lead: true } });
   if (!visit) return reply.status(404).send({ error: 'Visita não encontrada.' });

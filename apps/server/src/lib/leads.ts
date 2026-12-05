@@ -1,5 +1,6 @@
 import { Prisma, type Lead, type Organization, type OrganizationMember } from '@prisma/client';
 import { prisma } from './prisma.js';
+import { isWriteConflict } from './db-errors.js';
 import { getMembership } from './organizations.js';
 
 type Tx = Prisma.TransactionClient;
@@ -126,7 +127,7 @@ async function lockLead(tx: Tx, leadId: string): Promise<Lead | null> {
 }
 
 function isRetryable(err: unknown): boolean {
-  return err instanceof Prisma.PrismaClientKnownRequestError && ['P2002', 'P2034'].includes(err.code);
+  return (err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002') || isWriteConflict(err);
 }
 
 async function withRetry<T>(fn: () => Promise<T>, attempts = 3): Promise<T> {

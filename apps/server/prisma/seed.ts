@@ -1,7 +1,11 @@
 import { PrismaClient } from '@prisma/client';
+import { PrismaPg } from '@prisma/adapter-pg';
 import bcrypt from 'bcryptjs';
 
-const prisma = new PrismaClient();
+// Independente de src/ (a imagem de produção só tem dist/). Prisma 7: conexão pelo adaptador pg;
+// localmente o .env vem de prisma.config.ts (`prisma db seed`) ou do ambiente.
+const prisma = new PrismaClient({ adapter: new PrismaPg({ connectionString: process.env['DATABASE_URL'] }) });
+
 
 async function main() {
   // SEGURANÇA: credenciais lidas de variáveis de ambiente, nunca hardcoded.

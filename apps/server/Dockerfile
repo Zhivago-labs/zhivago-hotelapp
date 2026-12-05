@@ -34,6 +34,9 @@ COPY --from=build /repo/packages/shared ./packages/shared
 COPY --from=build /repo/apps/server/package.json apps/server/package.json
 COPY --from=build /repo/apps/server/dist apps/server/dist
 COPY --from=build /repo/apps/server/prisma apps/server/prisma
+# Prisma 7: a CLI (`prisma migrate deploy`, rodado pelo atualizar.sh dentro deste container) lê a
+# conexão e o caminho das migrations daqui, não mais do schema.
+COPY --from=build /repo/apps/server/prisma.config.ts apps/server/prisma.config.ts
 
 WORKDIR /repo/apps/server
 

@@ -1,6 +1,7 @@
 import type { FastifyRequest, FastifyReply } from 'fastify';
 import { z } from 'zod';
 import { prisma } from '../lib/prisma.js';
+import { validationIssues } from '../lib/validation.js';
 import { logAdminAction } from '../lib/admin-log.js';
 import { sendNotification } from '../services/notification.service.js';
 import { emitToAdmins, syncReportedFlag } from '../lib/chat-reports.js';
@@ -64,7 +65,7 @@ export async function resolveConversationReport(
 ): Promise<void> {
   const { id } = request.params as { id: string };
   const parsed = resolveSchema.safeParse(request.body);
-  if (!parsed.success) return reply.status(400).send({ error: parsed.error.errors });
+  if (!parsed.success) return reply.status(400).send({ error: validationIssues(parsed.error) });
 
   const report = await prisma.conversationReport.findUnique({
     where: { id },

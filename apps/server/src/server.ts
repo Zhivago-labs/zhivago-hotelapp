@@ -26,10 +26,12 @@ import { rateLimitKey } from './lib/rate-limit-key.js';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-// trustProxy: 1 — em produção a API só é alcançável pelo Caddy (docker-compose não publica a porta),
-// que repassa o IP do cliente em X-Forwarded-For. Sem isso, `req.ip` era o IP do Caddy e todos os
-// usuários dividiam o mesmo limite de requisições. Localmente (sem proxy) continua o IP do socket.
-const app = fastify({ logger: { level: 'error' }, trustProxy: 1 });
+// Em produção a API só é alcançável pelo Caddy (docker-compose não publica a porta), que repassa o
+// IP do cliente em X-Forwarded-For. Sem confiar no proxy, `req.ip` era o IP do Caddy e todos os
+// usuários dividiam o mesmo limite de requisições. Confia-se por ENDEREÇO (rede interna do Docker e
+// loopback), não por número de saltos — o fastify 5.12 removeu a contagem de saltos por permitir
+// falsificar o IP. Requisição vinda de endereço público nunca tem o X-Forwarded-For aceito.
+const app = fastify({ logger: { level: 'error' }, trustProxy: ['loopback', 'uniquelocal'] });
 
 // ─── PLUGINS ──────────────────────────────────────────────────────────────────
 

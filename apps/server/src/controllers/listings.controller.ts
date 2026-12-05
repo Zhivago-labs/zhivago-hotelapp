@@ -5,6 +5,7 @@ import { parse as parseCsv } from 'csv-parse/sync';
 import path from 'node:path';
 import { publicationIssues, omitOtherModalities, roomCountIssue } from '../lib/listing-publication.js';
 import { prisma } from '../lib/prisma.js';
+import { validationIssues } from '../lib/validation.js';
 import { catalogListing } from '../lib/catalog-listing.js';
 import { saveListingPhoto, InvalidImageError } from '../lib/images.js';
 import { sendNotification } from '../services/notification.service.js';
@@ -515,7 +516,7 @@ export async function createListing(
     console.error(error);
     return reply.status(400).send({
       error: 'Dados inválidos ou erro no banco.',
-      details: error instanceof z.ZodError ? error.errors : String(error),
+      details: error instanceof z.ZodError ? validationIssues(error) : String(error),
     });
   }
 }
@@ -647,7 +648,7 @@ export async function updateListing(
   });
 
   const parsed = schema.safeParse(request.body);
-  if (!parsed.success) return reply.status(400).send({ error: parsed.error.errors });
+  if (!parsed.success) return reply.status(400).send({ error: validationIssues(parsed.error) });
 
   const { buildingId, assignedAgentId, assumeBuildingLeads, availableFrom, ...rest } = parsed.data;
 
@@ -832,7 +833,7 @@ export async function reassignListingAgent(
 
   const schema = z.object({ agentId: z.string() });
   const parsed = schema.safeParse(request.body);
-  if (!parsed.success) return reply.status(400).send({ error: parsed.error.errors });
+  if (!parsed.success) return reply.status(400).send({ error: validationIssues(parsed.error) });
 
   const newAgentMembership = await prisma.organizationMember.findFirst({
     where: { userId: parsed.data.agentId, organizationId: listing.organizationId, status: 'ACTIVE' },
@@ -958,7 +959,7 @@ export async function rejectOrgListing(
 
   const schema = z.object({ reason: z.string().min(5) });
   const parsed = schema.safeParse(request.body);
-  if (!parsed.success) return reply.status(400).send({ error: parsed.error.errors });
+  if (!parsed.success) return reply.status(400).send({ error: validationIssues(parsed.error) });
 
   const listing = await prisma.listing.findUnique({ where: { id } });
   if (!listing) return reply.status(404).send({ error: 'Imóvel não encontrado.' });
@@ -1063,25 +1064,21 @@ export async function duplicateListing(
  */
 const importRowSchema = z
   .object({
-    nome: z.string({ required_error: 'Nome é obrigatório' }).trim().min(1, 'Nome é obrigatório'),
+    nome: z.string({ error: 'Nome é obrigatório' }).trim().min(1, 'Nome é obrigatório'),
     descricao: z.string().trim().optional(),
-    preco: z.coerce.number({ invalid_type_error: 'Preço inválido' }).positive('Preço deve ser maior que zero'),
-    tipo: z.enum(['casa', 'apartamento'], {
-      errorMap: () => ({ message: 'Tipo deve ser "casa" ou "apartamento"' }),
-    }),
-    categoria: z.enum(['aluguel', 'venda'], {
-      errorMap: () => ({ message: 'Categoria deve ser "aluguel" ou "venda"' }),
-    }),
+    preco: z.coerce.number({ error: 'Preço inválido' }).positive('Preço deve ser maior que zero'),
+    tipo: z.enum(['casa', 'apartamento'], { error: 'Tipo deve ser "casa" ou "apartamento"' }),
+    categoria: z.enum(['aluguel', 'venda'], { error: 'Categoria deve ser "aluguel" ou "venda"' }),
     ciclo_cobranca: z
-      .enum(['noite', 'mês'], { errorMap: () => ({ message: 'Ciclo de cobrança deve ser "noite" ou "mês"' }) })
+      .enum(['noite', 'mês'], { error: 'Ciclo de cobrança deve ser "noite" ou "mês"' })
       .optional(),
-    localizacao: z.string({ required_error: 'Localização é obrigatória' }).trim().min(1, 'Localização é obrigatória'),
-    quartos: z.coerce.number({ invalid_type_error: 'Quartos inválido' }).int().min(0).default(0),
-    suites: z.coerce.number({ invalid_type_error: 'Suítes inválidas' }).int().min(0).default(0),
-    banheiros: z.coerce.number({ invalid_type_error: 'Banheiros inválido' }).int().min(0).default(0),
-    vagas: z.coerce.number({ invalid_type_error: 'Vagas inválido' }).int().min(0).default(0),
+    localizacao: z.string({ error: 'Localização é obrigatória' }).trim().min(1, 'Localização é obrigatória'),
+    quartos: z.coerce.number({ error: 'Quartos inválido' }).int().min(0).default(0),
+    suites: z.coerce.number({ error: 'Suítes inválidas' }).int().min(0).default(0),
+    banheiros: z.coerce.number({ error: 'Banheiros inválido' }).int().min(0).default(0),
+    vagas: z.coerce.number({ error: 'Vagas inválido' }).int().min(0).default(0),
     imagens: z
-      .string({ required_error: 'Informe ao menos uma URL de imagem (separe várias com "|")' })
+      .string({ error: 'Informe ao menos uma URL de imagem (separe várias com "|")' })
       .trim()
       .min(1, 'Informe ao menos uma URL de imagem (separe várias com "|")'),
   })
@@ -1163,7 +1160,7 @@ export async function importListings(
 
     const parsed = importRowSchema.safeParse(normalized);
     if (!parsed.success) {
-      rowErrors.push({ row: rowNumber, messages: parsed.error.errors.map((e) => e.message) });
+      rowErrors.push({ row: rowNumber, messages: parsed.error.issues.map((e) => e.message) });
       return;
     }
 

@@ -3,13 +3,9 @@ generator client {
 }
 
 datasource db {
-  provider  = "postgresql"
-  // Em produção (Neon), DATABASE_URL é a connection string com pooling (host "-pooler") usada pelo
-  // app em runtime, e DIRECT_URL é a conexão direta (sem pooler) usada só por `prisma migrate` —
-  // sem isso, migrations podem falhar contra o pooler do Neon. Em dev local, sem Neon, as duas
-  // env vars podem apontar pro mesmo Postgres local (ver .env.example).
-  url       = env("DATABASE_URL")
-  directUrl = env("DIRECT_URL")
+  provider = "postgresql"
+  // Prisma 7: a URL não fica mais aqui. A CLI (migrate) lê de prisma.config.ts (DIRECT_URL, ou
+  // DATABASE_URL); o app conecta pelo adaptador pg em src/lib/prisma.ts (DATABASE_URL).
 }
 
 // ─── USUÁRIO ─────────────────────────────────────────────────────────────────

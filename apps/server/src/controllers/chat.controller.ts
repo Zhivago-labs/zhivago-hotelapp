@@ -1,5 +1,6 @@
 import type { FastifyRequest, FastifyReply } from 'fastify';
 import { prisma } from '../lib/prisma.js';
+import { validationIssues } from '../lib/validation.js';
 import { workspaceMembership, workspaceConversationScope } from '../lib/workspace.js';
 import { z } from 'zod';
 import { ensureLead, getCurrentAssignment, canManageListingConversation } from '../lib/leads.js';
@@ -442,7 +443,7 @@ export async function createOrGetConversation(request: FastifyRequest, reply: Fa
   } catch (error) {
     console.error(error);
     if (error instanceof z.ZodError) {
-      return reply.status(400).send({ message: 'Invalid data', errors: error.errors });
+      return reply.status(400).send({ message: 'Invalid data', errors: validationIssues(error) });
     }
     return reply.status(500).send({ message: 'Internal server error' });
   }

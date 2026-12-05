@@ -1,6 +1,7 @@
 import type { FastifyRequest, FastifyReply } from 'fastify';
 import { z } from 'zod';
 import { prisma } from '../lib/prisma.js';
+import { validationIssues } from '../lib/validation.js';
 import { sendNotification } from '../services/notification.service.js';
 import { logAdminAction } from '../lib/admin-log.js';
 import { computeCommercialMetrics } from '../lib/commercial-metrics.js';
@@ -82,7 +83,7 @@ export async function forceCancelBooking(
   const schema = z.object({ reason: z.string().min(5) });
 
   const parsed = schema.safeParse(request.body);
-  if (!parsed.success) return reply.status(400).send({ error: parsed.error.errors });
+  if (!parsed.success) return reply.status(400).send({ error: validationIssues(parsed.error) });
 
   // Mesmo núcleo do cancelamento de hóspede/anfitrião (lib/booking-policy + cancelBookingCore):
   // estadia finalizada protegida, negociação vinculada encerrada, registro no chat e na reserva.
@@ -171,7 +172,7 @@ export async function adminDeleteReview(
   const { id } = request.params as { id: string };
   const schema = z.object({ reason: z.string().optional() });
   const parsed = schema.safeParse(request.body ?? {});
-  if (!parsed.success) return reply.status(400).send({ error: parsed.error.errors });
+  if (!parsed.success) return reply.status(400).send({ error: validationIssues(parsed.error) });
 
   const review = await prisma.review.findUnique({ where: { id } });
   if (!review) return reply.status(404).send({ error: 'Avaliação não encontrada.' });
@@ -204,7 +205,7 @@ export async function broadcastNotification(
   });
 
   const parsed = schema.safeParse(request.body);
-  if (!parsed.success) return reply.status(400).send({ error: parsed.error.errors });
+  if (!parsed.success) return reply.status(400).send({ error: validationIssues(parsed.error) });
 
   const { title, message, targetStatus } = parsed.data;
 

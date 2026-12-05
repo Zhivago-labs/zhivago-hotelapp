@@ -1,5 +1,6 @@
 import type { FastifyRequest, FastifyReply } from 'fastify';
 import { prisma } from '../lib/prisma.js';
+import { validationIssues } from '../lib/validation.js';
 import { z } from 'zod';
 import sharp from 'sharp';
 import { saveUpload } from '../lib/storage.js';
@@ -370,7 +371,7 @@ export async function updatePushToken(
     return reply.send({ success: true });
   } catch (error) {
     if (error instanceof z.ZodError) {
-      return reply.status(400).send({ error: error.errors });
+      return reply.status(400).send({ error: validationIssues(error) });
     }
     console.error('Erro ao atualizar device de notificação:', error);
     return reply.status(500).send({ error: 'Erro ao atualizar token de notificação.' });

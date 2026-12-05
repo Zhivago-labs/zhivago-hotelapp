@@ -2,6 +2,8 @@ import type { FastifyRequest, FastifyReply } from 'fastify';
 import { z } from 'zod';
 import { Prisma } from '@prisma/client';
 import { prisma } from '../lib/prisma.js';
+import { validationIssues } from '../lib/validation.js';
+import { isWriteConflict } from '../lib/db-errors.js';
 import { ensureLeadTx, getCurrentAssignment, canManageListingConversation, closeLeadForDealOutcome } from '../lib/leads.js';
 import { canManageOrgListing } from './listings.controller.js';
 import { closeNegotiationsForBookingTx } from '../lib/negotiations.js';
@@ -75,7 +77,7 @@ async function resolveListingContact(db: Tx, listing: { ownerId: string | null }
 
 const SERIALIZATION_RETRIES = 3;
 function isSerializationFailure(error: unknown): boolean {
-  return error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2034';
+  return isWriteConflict(error);
 }
 /** P2002 vindo de outra requisição criando o mesmo lead (repetir reaproveita o lead); não a chave do pedido. */
 async function isLeadCreationRace(error: unknown, userId: string, clientRequestId: string | undefined): Promise<boolean> {
@@ -112,7 +114,7 @@ export async function createBooking(request: FastifyRequest, reply: FastifyReply
 
   const parsed = createSchema.safeParse(request.body);
   if (!parsed.success) {
-    return reply.status(400).send({ error: parsed.error.errors });
+    return reply.status(400).send({ error: validationIssues(parsed.error) });
   }
   const header = request.headers['idempotency-key'];
   const clientRequestId = parsed.data.clientRequestId ?? (typeof header === 'string' && header.trim() ? header.trim().slice(0, 100) : undefined);
@@ -452,7 +454,7 @@ export async function setBookingDiscount(request: FastifyRequest, reply: Fastify
 
   const schema = z.object({ discountedPrice: z.number().positive().nullable() });
   const parsed = schema.safeParse(request.body);
-  if (!parsed.success) return reply.status(400).send({ error: parsed.error.errors });
+  if (!parsed.success) return reply.status(400).send({ error: validationIssues(parsed.error) });
 
   try {
     const booking = await prisma.booking.findUnique({ where: { id }, include: { listing: true } });
