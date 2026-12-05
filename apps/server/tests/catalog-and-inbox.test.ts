@@ -64,3 +64,16 @@ test('CSV keeps valid suites, reports inconsistent rows, and accepts files witho
   const legacy = await upload(header + '\n' + row);
   assert.equal(legacy.json().listings[0].suites, 0);
 });
+
+test('CSV com cabeçalho malicioso (__proto__/constructor) não altera objetos internos', async () => {
+  persistence.listing = { create: async ({ data }: any) => data };
+  persistence.$transaction = (operations: Promise<unknown>[]) => Promise.all(operations);
+  const boundary = 'catalog-proto';
+  const csv = 'nome,preco,tipo,categoria,localizacao,quartos,banheiros,imagens,__proto__,constructor\n'
+    + 'Casa,300000,casa,venda,Centro,2,1,https://example.test/casa.jpg,{"isAdmin":true},x';
+  const response = await app.inject({ method: 'POST', url: '/listings/import', headers: { ...headers, 'content-type': 'multipart/form-data; boundary=' + boundary },
+    payload: '--' + boundary + '\r\nContent-Disposition: form-data; name="file"; filename="casas.csv"\r\nContent-Type: text/csv\r\n\r\n' + csv + '\r\n--' + boundary + '--\r\n' });
+  assert.ok([200, 400].includes(response.statusCode), `resposta controlada (veio ${response.statusCode})`);
+  assert.equal(({} as any).isAdmin, undefined, 'protótipo global intacto');
+  assert.equal(typeof ({} as any).constructor, 'function', 'constructor intacto');
+});
