@@ -9,7 +9,7 @@
     "build": "prisma generate && tsc",
     "start": "node dist/server.js",
     "test": "tsx --test --test-reporter=spec tests/*.test.ts src/**/*.test.ts",
-    "test:db": "tsx tests/chat-close-block.db.ts && tsx tests/crm-contacts-distribution.db.ts && tsx tests/p0-first-delivery.db.ts && tsx tests/showcase-permissions.ts && tsx tests/workspace-permissions.ts",
+    "test:db": "tsx tests/chat-close-block.db.ts && tsx tests/crm-contacts-distribution.db.ts && tsx tests/p0-first-delivery.db.ts && tsx tests/showcase-permissions.ts && tsx tests/workspace-permissions.ts && tsx tests/org-roles-matrix.db.ts",
     "test:all": "npm test && npm run test:db"
   },
   "keywords": [],
@@ -20,7 +20,7 @@
   },
   "dependencies": {
     "@fastify/cors": "^11.2.0",
-    "@fastify/jwt": "^10.0.0",
+    "@fastify/jwt": "^10.2.9",
     "@fastify/multipart": "^10.0.0",
     "@fastify/rate-limit": "^10.0.0",
     "@fastify/static": "^9.1.0",
