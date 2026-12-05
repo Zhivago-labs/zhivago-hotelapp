@@ -2,6 +2,7 @@ import type { FastifyInstance } from 'fastify';
 import { authenticate } from '../middlewares/authenticate.js';
 import { requireOrgRole } from '../lib/organizations.js';
 import { getWorkspace, getWorkspaceContacts, getWorkspaceContact, getWorkspaceBookings, getWorkspaceMessages } from '../controllers/workspace.controller.js';
+import { getActionQueue } from '../controllers/action-queue.controller.js';
 import {
   createOrganization,
   getMyOrganization,
@@ -37,6 +38,8 @@ import {
 
 export async function organizationsRoutes(app: FastifyInstance): Promise<void> {
   app.get('/organizations/workspace', { preHandler: [authenticate] }, getWorkspace);
+  // Fila "Precisa de mim": o que pede ação agora (minha carteira; gestão pode ver a equipe).
+  app.get('/organizations/action-queue', { preHandler: [authenticate] }, getActionQueue);
   app.get('/organizations/contacts', { preHandler: [authenticate] }, getWorkspaceContacts);
   app.get('/organizations/contacts/:userId', { preHandler: [authenticate] }, getWorkspaceContact);
   app.get('/organizations/bookings', { preHandler: [authenticate] }, getWorkspaceBookings);

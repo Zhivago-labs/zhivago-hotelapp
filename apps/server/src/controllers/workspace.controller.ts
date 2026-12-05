@@ -5,6 +5,7 @@ import { prisma } from '../lib/prisma.js';
 import { workspaceMembership, workspaceLeadScope, workspaceListingScope, workspaceConversationScope, WORKSPACE_READ_ALL } from '../lib/workspace.js';
 import { buildLeadWhere, leadFilterSchema, opportunitySelect, summarizePeople, toOpportunity } from '../lib/crm-query.js';
 import { SLA_OVERDUE_HOURS, computeSlaStatus } from '../lib/leads.js';
+import { loadAttendanceMetrics } from '../lib/attendance-metrics.js';
 
 const OPEN = { status: { notIn: ['WON', 'LOST'] } };
 
@@ -34,8 +35,7 @@ export async function getWorkspace(request: FastifyRequest, reply: FastifyReply)
   const overdueCut = new Date(Date.now() - SLA_OVERDUE_HOURS * 3_600_000);
   const leadCard = { id: true, status: true, createdAt: true, user: { select: { name: true } }, listing: { select: { name: true } } } as const;
 
-  const [leads, listings, visits, seasonCount, upcomingBookings, newNoResponse, newNoResponseCount, unassigned, unassignedCount, overdue, overdueCount, tasks, visitsToday] = await Promise.all([
-    prisma.lead.findMany({ where: { ...scope, createdAt: { gte: since } }, select: { id: true, userId: true, status: true, createdAt: true, assignments: { select: { firstContactAt: true } } } }),
+  const [listings, visits, seasonCount, upcomingBookings, newNoResponse, newNoResponseCount, unassigned, unassignedCount, overdue, overdueCount, tasks, visitsToday] = await Promise.all([
     prisma.listing.findMany({ where: listingScope, select: { id: true, name: true, status: true, viewCount: true, _count: { select: { leads: true } } }, orderBy: { viewCount: 'desc' } }),
     prisma.visit.findMany({ where: { lead: scope, scheduledAt: { gte: new Date() }, status: { in: ['SCHEDULED', 'CONFIRMED'] } }, include: { lead: { select: { id: true, user: { select: { name: true } }, listing: { select: { name: true } } } } }, orderBy: { scheduledAt: 'asc' }, take: 8 }),
     prisma.listing.count({ where: { organizationId: member.organizationId, operationType: 'DAILY_RENT' } }),
@@ -70,17 +70,22 @@ export async function getWorkspace(request: FastifyRequest, reply: FastifyReply)
     }),
   ]);
   const pendingWhere = { ...scope, ...OPEN, OR: [{ status: 'NEW' }, { assignments: { none: { unassignedAt: null } } }] };
-  const [pending, pendingCount] = await Promise.all([
+  const [pending, pendingCount, cohort] = await Promise.all([
     prisma.lead.findMany({ where: pendingWhere, select: { id: true, status: true, user: { select: { name: true } }, listing: { select: { name: true } } }, orderBy: { createdAt: 'asc' }, take: 8 }),
     prisma.lead.count({ where: pendingWhere }),
+    // Intenção × atendimento: clique sozinho no WhatsApp não conta como oportunidade.
+    loadAttendanceMetrics(scope, since),
   ]);
+  const attendance = cohort.metrics;
   const trend: Record<string, number> = {};
-  for (const lead of leads) { const key = lead.createdAt.toISOString().slice(0, 10); trend[key] = (trend[key] ?? 0) + 1; }
-  const contacted = leads.filter((lead) => lead.assignments.some((a) => a.firstContactAt !== null)).length;
+  for (const lead of cohort.opportunities) { const key = lead.createdAt.toISOString().slice(0, 10); trend[key] = (trend[key] ?? 0) + 1; }
+
   return reply.send({
     days, since, scope: mine ? 'assigned' : 'organization', canSwitchScope: broad,
-    newLeads: leads.length, uniqueContacts: new Set(leads.map((lead) => lead.userId)).size,
-    pendingCount, contactedRate: leads.length ? contacted / leads.length : null,
+    // newLeads = oportunidades reais (sem os cliques que não viraram conversa/contato/proposta).
+    newLeads: attendance.opportunities, uniqueContacts: new Set(cohort.opportunities.map((lead) => lead.userId)).size,
+    pendingCount, contactedRate: attendance.opportunities ? attendance.responded / attendance.opportunities : null,
+    attendance,
     published: listings.filter((item) => item.status === 'APPROVED').length,
     topListings: listings.slice(0, 5), topContactListings: [...listings].sort((a, b) => b._count.leads - a._count.leads).slice(0, 5),
     pending, visits, trend, upcomingBookings, hasSeason: seasonCount > 0,
