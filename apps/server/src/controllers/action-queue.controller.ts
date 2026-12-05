@@ -165,7 +165,9 @@ export async function getActionQueue(request: FastifyRequest, reply: FastifyRepl
     const lead = leadById.get(row.leadId);
     if (!lead) return [];
     return [{
-      id: `w-${row.conversationId}`, kind: 'WAITING', name: lead.user.name, listing: lead.listing.name, detail: snippet(row.content, row.type),
+      // Assistente não lê as conversas: vê que o cliente espera, sem o texto da mensagem.
+      id: `w-${row.conversationId}`, kind: 'WAITING', name: lead.user.name, listing: lead.listing.name,
+      detail: member.role === 'ASSISTANT' ? 'Mensagem do cliente' : snippet(row.content, row.type),
       at: row.at.toISOString(), overdue: now.getTime() - row.at.getTime() > 4 * 3_600_000, sla: slaOf(lead),
       leadId: lead.id, conversationId: row.conversationId, externalContactId: null, responsible: responsibleOf(lead),
     }];

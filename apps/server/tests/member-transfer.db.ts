@@ -70,6 +70,8 @@ try {
   assert.equal((await prisma.user.findUniqueOrThrow({ where: { id: broker.id } })).accountType, 'INDIVIDUAL');
   // Histórico preservado: a atribuição antiga continua apontando para o vínculo antigo.
   assert.ok(await prisma.leadAssignment.findFirst({ where: { leadId: closed.id, brokerId: mBroker.id } }));
+  // ...mas quem saiu não é mais o responsável atual da encerrada (cliente que volta não cai com ele).
+  assert.equal(await prisma.leadAssignment.count({ where: { leadId: closed.id, brokerId: mBroker.id, unassignedAt: null } }), 0);
   // Gestão avisada; ação registrada.
   assert.ok(await prisma.notification.findFirst({ where: { userId: ownerA.id, title: 'Integrante saiu da equipe' } }));
   assert.ok(await prisma.organizationAuditLog.findFirst({ where: { organizationId: orgA.id, action: 'MEMBER_LEFT', entityId: mBroker.id } }));

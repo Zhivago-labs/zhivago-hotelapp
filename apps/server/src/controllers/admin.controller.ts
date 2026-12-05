@@ -6,6 +6,7 @@ import { validationIssues } from '../lib/validation.js';
 import { publicationIssues } from '../lib/listing-publication.js';
 import { sendNotification } from '../services/notification.service.js';
 import { logAdminAction } from '../lib/admin-log.js';
+import { disconnectUserSockets } from '../socket.js';
 import { archiveOrDeleteListing } from '../lib/listing-archive.js';
 
 function adminId(request: FastifyRequest): string {
@@ -211,6 +212,7 @@ export async function updateUserStatus(
     },
     select: { id: true, name: true, email: true, role: true, status: true },
   });
+  if (parsed.data.status !== 'ACTIVE') disconnectUserSockets(id);
 
   await logAdminAction({
     adminId: adminId(request),
@@ -260,6 +262,8 @@ export async function updateUserRole(
     data: { role: parsed.data.role, tokenVersion: { increment: 1 } },
     select: { id: true, name: true, email: true, role: true },
   });
+  // Sem isso, quem perdeu o papel de admin seguiria recebendo ao vivo as conversas denunciadas.
+  disconnectUserSockets(id);
 
   await logAdminAction({
     adminId: adminId(request),

@@ -51,5 +51,7 @@ export async function authenticate(
     role: user.role,
     status: user.status,
     tokenVersion: user.tokenVersion,
+    // 'browser' = chave curta entregue ao navegador pelo site (ver issueBrowserToken).
+    kind: (payload as { kind?: string }).kind === 'browser' ? 'browser' : 'session',
   };
 }

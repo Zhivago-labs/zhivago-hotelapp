@@ -29,6 +29,19 @@ export async function findCustomerAccount(email?: string | null, phone?: string 
   return { ok: false, status: 404, error: 'Nenhuma conta encontrada com esse e-mail ou telefone. Peça ao cliente para se cadastrar no Zhivago.' };
 }
 
+/**
+ * Procurar uma conta pelo e-mail ou telefone revela quem está cadastrado (e, na ficha, os dados de
+ * contato). Só imobiliária verificada pela Zhivago pode: uma conta nova que se declara imobiliária
+ * não vira um buscador de pessoas.
+ */
+export const LOOKUP_UNVERIFIED_ERROR =
+  'Procurar cliente pelo telefone ou e-mail fica disponível depois que a Zhivago verificar a sua imobiliária. Enquanto isso, registre em "Fora do site".';
+
+export async function canLookupCustomers(organizationId: string): Promise<boolean> {
+  const org = await prisma.organization.findUnique({ where: { id: organizationId }, select: { verified: true } });
+  return org?.verified === true;
+}
+
 /** "ana.souza@email.com" → "an•••@email.com": basta para a equipe reconhecer a conta certa. */
 export function maskEmail(email: string): string {
   const [local = '', domain = ''] = email.split('@');

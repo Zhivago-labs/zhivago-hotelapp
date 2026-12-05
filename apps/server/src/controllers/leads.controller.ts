@@ -6,7 +6,7 @@ import { validationIssues } from '../lib/validation.js';
 import { getMembership } from '../lib/organizations.js';
 import { workspaceMembership, workspaceLeadScope, WORKSPACE_READ_ALL } from '../lib/workspace.js';
 import { buildLeadWhere, leadFilterSchema } from '../lib/crm-query.js';
-import { findCustomerAccount } from '../lib/customer-lookup.js';
+import { canLookupCustomers, findCustomerAccount, LOOKUP_UNVERIFIED_ERROR } from '../lib/customer-lookup.js';
 import {
   transferLead,
   getCurrentAssignment,
@@ -198,6 +198,10 @@ export async function getUnassignedQueue(request: FastifyRequest, reply: Fastify
     prisma.lead.findFirst({ where: baseWhere, orderBy: { createdAt: 'asc' }, select: { createdAt: true } }),
   ]);
   const problem = leadEligibilityProblem(membership, membership.organizationId);
+  // Contato do cliente só para quem distribui (gestão). O corretor vê nome e imóvel; e-mail e
+  // telefone aparecem quando ele assume a oportunidade.
+  const seesContact = WORKSPACE_READ_ALL.includes(membership.role);
+  const visibleItems = seesContact ? items : items.map(({ user, ...rest }) => ({ ...rest, user: { id: user.id, name: user.name, email: null, phone: null } }));
   return reply.send({
     total,
     page,
@@ -214,7 +218,7 @@ export async function getUnassignedQueue(request: FastifyRequest, reply: Fastify
       canClaim: problem === null,
       claimBlockedReason: problem ? ELIGIBILITY_MESSAGES[problem] : null,
     },
-    items: items.map((item) => ({
+    items: visibleItems.map((item) => ({
       ...item,
       ageHours: (now - item.createdAt.getTime()) / 3_600_000,
       queueReasonLabel: item.queueReason ? QUEUE_REASON_LABELS[item.queueReason] ?? item.queueReason : 'Sem responsável',
@@ -531,6 +535,7 @@ export async function registerLeadHandler(request: FastifyRequest, reply: Fastif
   const listing = await prisma.listing.findUnique({ where: { id: data.listingId }, select: { id: true, organizationId: true } });
   if (!listing || listing.organizationId !== membership.organizationId) return reply.status(404).send({ error: 'Imóvel não encontrado na sua imobiliária.' });
 
+  if (!(await canLookupCustomers(membership.organizationId))) return reply.status(403).send({ error: LOOKUP_UNVERIFIED_ERROR });
   const found = await findCustomerAccount(data.email, data.phone);
   if (!found.ok) {
     const error = found.status === 404 ? `${found.error} Ou registre em "Fora do site" e vincule depois.` : found.error;

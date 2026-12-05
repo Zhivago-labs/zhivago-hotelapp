@@ -871,6 +871,12 @@ export async function planAndApplyMemberDeparture(
   for (const { lead } of open) {
     await lockLead(tx, lead.id);
     if (isClosedStatus(lead.status)) {
+      // Encerrada fica no histórico, mas sem quem saiu como responsável atual: se o cliente voltar
+      // a chamar, a conversa, a reserva e a proposta não vão para quem já não é da equipe.
+      await tx.leadAssignment.updateMany({
+        where: { leadId: lead.id, brokerId: departing.id, unassignedAt: null },
+        data: { unassignedAt: new Date(), reason: 'Integrante saiu da organização.' },
+      });
       plan.push({ leadId: lead.id, outcome: 'KEPT_CLOSED' });
       continue;
     }

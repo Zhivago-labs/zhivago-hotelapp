@@ -44,7 +44,9 @@ export async function leadsRoutes(app: FastifyInstance): Promise<void> {
   app.get('/leads/assignees', { preHandler: [authenticate] }, getLeadAssignees);
 
   // Registro de entrada pela equipe e intenção por canal externo (cliente logado).
-  app.post('/leads', { preHandler: [authenticate] }, registerLeadHandler);
+  // Busca de conta por e-mail/telefone: limite por pessoa (a chave do limite é o usuário logado).
+  const lookupLimit = { rateLimit: { max: 60, timeWindow: '1 hour' } };
+  app.post('/leads', { preHandler: [authenticate], config: lookupLimit }, registerLeadHandler);
   app.post('/leads/intent', { preHandler: [authenticate], config: { rateLimit: { max: 30, timeWindow: '15 minutes' } } }, recordChannelIntentHandler);
   app.post('/leads/bulk-assign', manage, bulkAssignHandler);
   app.post('/leads/auto-distribute', manage, autoDistributeHandler);
@@ -70,6 +72,6 @@ export async function leadsRoutes(app: FastifyInstance): Promise<void> {
   app.get('/external-contacts', { preHandler: [authenticate] }, listExternalContacts);
   app.post('/external-contacts', { preHandler: [authenticate] }, createExternalContact);
   app.patch('/external-contacts/:id', { preHandler: [authenticate] }, updateExternalContact);
-  app.post('/external-contacts/:id/link-preview', { preHandler: [authenticate] }, previewExternalContactLink);
-  app.post('/external-contacts/:id/link', { preHandler: [authenticate] }, confirmExternalContactLink);
+  app.post('/external-contacts/:id/link-preview', { preHandler: [authenticate], config: lookupLimit }, previewExternalContactLink);
+  app.post('/external-contacts/:id/link', { preHandler: [authenticate], config: lookupLimit }, confirmExternalContactLink);
 }

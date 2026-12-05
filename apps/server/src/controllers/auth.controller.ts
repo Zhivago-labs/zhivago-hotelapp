@@ -1,5 +1,7 @@
 import type { FastifyRequest, FastifyReply } from 'fastify';
 import bcrypt from 'bcryptjs';
+import { randomInt } from 'node:crypto';
+import { disconnectUserSockets } from '../socket.js';
 import { z } from 'zod';
 import sharp from 'sharp';
 import { prisma } from '../lib/prisma.js';
@@ -462,6 +464,7 @@ export async function updatePassword(
     where: { id },
     data: { passwordHash, tokenVersion: { increment: 1 } },
   });
+  disconnectUserSockets(id);
 
   return reply.send({ message: 'Senha atualizada com sucesso.' });
 }
@@ -492,8 +495,8 @@ export async function forgotPassword(
     return reply.send({ message: 'Se o e-mail estiver cadastrado, as instruções foram enviadas.' });
   }
 
-  // Gera token numérico de 6 dígitos
-  const token = Math.floor(100000 + Math.random() * 900000).toString();
+  // Código numérico de 6 dígitos (gerador criptográfico)
+  const token = randomInt(100000, 1_000_000).toString();
 
   // Hash do token antes de armazenar — se o banco for comprometido,
   // os tokens de reset não são utilizáveis diretamente.
@@ -501,21 +504,46 @@ export async function forgotPassword(
 
   // Expiração reduzida para 15 minutos (era 1h) — janela menor de ataque
   const expiry = new Date(Date.now() + 15 * 60 * 1000);
+  // Último código pedido há menos de 1 hora (a validade é de 15 minutos a partir do pedido).
+  const recentRequest = !!user.resetTokenExpiry && user.resetTokenExpiry.getTime() > Date.now() - 45 * 60 * 1000;
 
   await prisma.user.update({
     where: { id: user.id },
     data: {
       resetToken: tokenHash,
       resetTokenExpiry: expiry,
-      resetAttempts: 0, // Reseta contador de tentativas para o novo token
+      // Tentativas erradas contam por 1 hora, mesmo pedindo código novo: pedir de novo não dá mais 5
+      // chances de adivinhar.
+      ...(recentRequest ? {} : { resetAttempts: 0 }),
     },
   });
 
-  // Importação dinâmica do serviço de e-mail para evitar carregá-lo na inicialização
+  // Envio sem esperar: a resposta (e o tempo dela) é igual exista ou não a conta, e falha de e-mail
+  // não vira erro visível.
   const { sendResetPasswordEmail } = await import('../lib/mail.js');
-  await sendResetPasswordEmail(user.email, token); // Envia token em texto plano por e-mail
+  sendResetPasswordEmail(user.email, token).catch((err) => request.log.error({ err: String(err) }, 'Falha ao enviar código de redefinição'));
 
   return reply.send({ message: 'Se o e-mail estiver cadastrado, as instruções foram enviadas.' });
+}
+
+// ─── CHAVE CURTA PARA O NAVEGADOR ─────────────────────────────────────────────
+
+/** Validade da chave que o site entrega à página (o cookie da sessão nunca vai para o navegador). */
+export const BROWSER_TOKEN_TTL_SECONDS = Number(process.env.BROWSER_TOKEN_TTL_SECONDS) || 30 * 60; // ajustável só para teste
+
+/**
+ * O site (servidor Next, com a sessão de 7 dias guardada em cookie protegido) troca a sessão por
+ * uma chave de 30 minutos, que é a única que aparece na página e no navegador. Se vazar (script
+ * injetado, extensão, página salva), vale pouco tempo e não gera outras chaves: só a sessão gera.
+ */
+export async function issueBrowserToken(request: FastifyRequest, reply: FastifyReply): Promise<void> {
+  const user = request.user as { id: string; email: string; role: string; tokenVersion: number; kind?: string };
+  if (user.kind === 'browser') return reply.status(403).send({ error: 'Use a sessão para renovar a chave.' });
+  const token = await reply.jwtSign(
+    { id: user.id, email: user.email, role: user.role, tokenVersion: user.tokenVersion, kind: 'browser' },
+    { expiresIn: BROWSER_TOKEN_TTL_SECONDS }
+  );
+  return reply.send({ token, expiresAt: new Date(Date.now() + BROWSER_TOKEN_TTL_SECONDS * 1000).toISOString() });
 }
 
 // ─── RESET PASSWORD ───────────────────────────────────────────────────────────
@@ -546,9 +574,10 @@ export async function resetPassword(
 
   // Proteção contra brute-force: bloqueia após 5 tentativas erradas
   if (user.resetAttempts >= 5) {
+    // Invalida o código, mas mantém a contagem: novo código só volta a valer depois de 1 hora.
     await prisma.user.update({
       where: { id: user.id },
-      data: { resetToken: null, resetTokenExpiry: null, resetAttempts: 0 },
+      data: { resetToken: null },
     });
     return reply.status(429).send({ error: 'Muitas tentativas. Solicite um novo código.' });
   }
@@ -576,6 +605,7 @@ export async function resetPassword(
       tokenVersion: { increment: 1 },
     },
   });
+  disconnectUserSockets(user.id);
 
   return reply.send({ message: 'Senha redefinida com sucesso. Você já pode fazer login.' });
 }

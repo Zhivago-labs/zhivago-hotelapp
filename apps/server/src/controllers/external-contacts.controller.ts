@@ -4,7 +4,7 @@ import type { OrganizationMember, Prisma } from '@prisma/client';
 import { prisma } from '../lib/prisma.js';
 import { workspaceMembership, WORKSPACE_READ_ALL } from '../lib/workspace.js';
 import { ensureLeadDetailed, LEAD_MANAGE_ROLES, TEAM_ENTRY_SOURCES } from '../lib/leads.js';
-import { findCustomerAccount, maskEmail, maskPhone } from '../lib/customer-lookup.js';
+import { canLookupCustomers, findCustomerAccount, LOOKUP_UNVERIFIED_ERROR, maskEmail, maskPhone } from '../lib/customer-lookup.js';
 
 /**
  * Contatos de fora do site (P1 · CRM para quem atende fora do site). A equipe registra quem chegou
@@ -224,6 +224,7 @@ export async function previewExternalContactLink(request: FastifyRequest, reply:
   if (!parsed.success) return reply.status(400).send({ error: 'Dados inválidos.' });
   const email = parsed.data.email || (parsed.data.phone ? null : loaded.contact.email);
   const phone = parsed.data.phone || (parsed.data.email ? null : loaded.contact.phone);
+  if (!(await canLookupCustomers(loaded.member.organizationId))) return reply.status(403).send({ error: LOOKUP_UNVERIFIED_ERROR });
   const found = await findCustomerAccount(email, phone);
   if (!found.ok) return reply.status(found.status).send({ error: found.error });
   const c = found.customer;
@@ -246,6 +247,7 @@ export async function confirmExternalContactLink(request: FastifyRequest, reply:
   if (!listingId) return reply.status(400).send({ error: 'Escolha o imóvel da oportunidade.' });
   if (!(await validListing(listingId, member.organizationId))) return reply.status(400).send({ error: 'Imóvel não encontrado na sua imobiliária.' });
 
+  if (!(await canLookupCustomers(member.organizationId))) return reply.status(403).send({ error: LOOKUP_UNVERIFIED_ERROR });
   const found = await findCustomerAccount(parsed.data.email, parsed.data.phone);
   if (!found.ok || found.customer.id !== parsed.data.userId) {
     return reply.status(409).send({ error: 'A conta encontrada mudou. Procure de novo antes de confirmar.' });

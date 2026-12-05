@@ -11,6 +11,7 @@ import {
   updatePassword,
   forgotPassword,
   resetPassword,
+  issueBrowserToken,
 } from '../controllers/auth.controller.js';
 
 export async function authRoutes(app: FastifyInstance): Promise<void> {
@@ -29,6 +30,9 @@ export async function authRoutes(app: FastifyInstance): Promise<void> {
   // GET /auth/me — perfil do usuário logado
   app.get('/auth/me', { preHandler: [authenticate] }, me);
 
+  // POST /auth/browser-token — chave curta (30 min) para o site entregar à página
+  app.post('/auth/browser-token', { preHandler: [authenticate] }, issueBrowserToken);
+
   // PATCH /auth/me — atualizar perfil
   app.patch('/auth/me', { preHandler: [authenticate] }, updateMe);
 
@@ -39,8 +43,8 @@ export async function authRoutes(app: FastifyInstance): Promise<void> {
   app.patch('/auth/password', { preHandler: [authenticate] }, updatePassword);
 
   // POST /auth/forgot-password — pedir link/token de recuperação
-  app.post('/auth/forgot-password', forgotPassword);
+  app.post('/auth/forgot-password', { config: { rateLimit: { max: 5, timeWindow: '15 minutes' } } }, forgotPassword);
 
   // POST /auth/reset-password — redefinir com token
-  app.post('/auth/reset-password', resetPassword);
+  app.post('/auth/reset-password', { config: { rateLimit: { max: 10, timeWindow: '15 minutes' } } }, resetPassword);
 }

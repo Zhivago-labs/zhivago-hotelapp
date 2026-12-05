@@ -8,12 +8,12 @@ Durante o mapeamento encontrei DOIS SEGREDOS REAIS COMMITADOS NO HISTORICO DO
 GIT (repo Zhivago-labs/zhivago-hotelapp no GitHub):
 
 1. server/prisma/seed.ts (historico) contem e-mail e senha reais em texto
-   puro de uma conta ADMIN (fabiodemelo123s@outlook.com / senha em claro
+   puro de uma conta ADMIN (<e-mail removido> / senha em claro
    no codigo).
 
 2. server/prisma/prisma/dev.db (historico) e um dump SQLite real com a
    tabela User completa - 6 usuarios reais, incluindo e-mails pessoais
-   (maria123@gmail.com, luizlopes12@gmail.com, luanatostes407@gmail.com,
+   (<e-mail removido>, <e-mail removido>, <e-mail removido>,
    etc.) e os hashes bcrypt de senha de todos eles.
 
 Recomendacao: trocar essa senha de admin onde for reaproveitada, e tratar o
@@ -135,8 +135,8 @@ Localizacao: server/prisma/seed.ts:7-8 (historico) e
 apps/server/prisma/seed.ts:7-8 (arquivo atual, ainda nao commitado no novo
 caminho, mas identico)
 
-Problema: "const email = 'fabiodemelo123s@outlook.com'; const password =
-'eusoulost11';" - usados para criar/garantir uma conta ADMIN real.
+Problema: "const email = '<e-mail removido>'; const password =
+'<senha removida>';" - usados para criar/garantir uma conta ADMIN real.
 
 Por que e vulneravel: Senha real de uma conta administrativa, em texto
 plano, versionada em um repositorio remoto (GitHub).
@@ -147,8 +147,8 @@ login funcionais de uma conta ADMIN - acesso total ao painel administrativo
 outros usuarios a admin).
 
 Evidencia:
-  const email = 'fabiodemelo123s@outlook.com';
-  const password = 'eusoulost11';
+  const email = '<e-mail removido>';
+  const password = '<senha removida>';
   ...
   role: 'ADMIN', status: 'ACTIVE',
 

@@ -530,6 +530,15 @@ export function setupSocket(io: SocketIOServer) {
 }
 
 /**
+ * Derruba as conexões ao vivo de alguém (banimento, troca de papel, troca de senha). A pessoa
+ * reconecta e passa de novo pela validação do token, que já foi invalidado.
+ */
+export function disconnectUserSockets(userId: string): void {
+  if (!ioInstance) return; // testes e scripts sem socket
+  ioInstance.in(`room_${userId}`).disconnectSockets(true);
+}
+
+/**
  * Retorna a instância ativa do Socket.io para envio de eventos a partir de rotas HTTP normais.
  */
 export function getIO(): SocketIOServer {

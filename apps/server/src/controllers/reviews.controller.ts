@@ -97,8 +97,10 @@ export async function getReviews(request: FastifyRequest, reply: FastifyReply) {
   try {
     const reviews = await prisma.review.findMany({
       where: { listingId },
-      include: {
-        user: { select: { name: true, avatar: true } }
+      // Campos públicos só: sem id de quem avaliou nem da reserva (o id levava ao perfil da pessoa).
+      select: {
+        id: true, rating: true, comment: true, createdAt: true, listingId: true,
+        user: { select: { name: true, avatar: true } },
       },
       orderBy: { createdAt: 'desc' }
     });

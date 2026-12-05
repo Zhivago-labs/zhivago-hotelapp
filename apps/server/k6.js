@@ -60,8 +60,8 @@ export function setup() {
     const adminLoginRes = http.post(
         `${BASE_URL}/auth/login`,
         JSON.stringify({
-            email: 'fabiodemelo123s@outlook.com',
-            password: 'eusoulost11',
+            email: ADMIN_EMAIL,
+            password: ADMIN_PASSWORD,
         }),
         { headers }
     );
@@ -204,7 +204,7 @@ export default function (data) {
         group('Login JWT', () => {
             const res = http.post(
                 `${BASE_URL}/auth/login`,
-                JSON.stringify({ email: 'fabiodemelo123s@outlook.com', password: 'eusoulost11' }),
+                JSON.stringify({ email: ADMIN_EMAIL, password: ADMIN_PASSWORD }),
                 { headers }
             );
             check(res, {
@@ -529,7 +529,7 @@ export default function (data) {
             );
             const resSenhaErrada = http.post(
                 `${BASE_URL}/auth/login`,
-                JSON.stringify({ email: 'fabiodemelo123s@outlook.com', password: 'senhaerrada' }),
+                JSON.stringify({ email: ADMIN_EMAIL, password: 'senhaerrada' }),
                 { headers }
             );
             check(resEmailErrado, { '[5.5a] E-mail inex. → 401': (r) => r.status === 401 });

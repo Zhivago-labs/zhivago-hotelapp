@@ -14,7 +14,8 @@ import {
 export async function offersRoutes(app: FastifyInstance): Promise<void> {
   // Negociação de valor no chat (lib/negotiations.ts)
   app.get('/conversations/:id/negotiations', { preHandler: [authenticate] }, getConversationNegotiations);
-  app.post('/conversations/:id/negotiations/rounds', { preHandler: [authenticate] }, createNegotiationRound);
+  // Limite de propostas por pessoa: sem ele, dava para descobrir o piso sigiloso testando valores.
+  app.post('/conversations/:id/negotiations/rounds', { preHandler: [authenticate], config: { rateLimit: { max: 10, timeWindow: '1 hour' } } }, createNegotiationRound);
   app.patch('/offers/:id/accept', { preHandler: [authenticate] }, acceptOffer);
   app.patch('/offers/:id/withdraw', { preHandler: [authenticate] }, withdrawOffer);
   // Acordo × fechamento: aceitar valor não encerra o negócio; fechar e desfazer são explícitos.

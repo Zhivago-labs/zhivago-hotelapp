@@ -87,10 +87,12 @@ export async function getUserProfile(
         verified: true,
         logoUrl: true, coverUrl: true, publicDescription: true, publicLocation: true,
         publicPhone: true, publicEmail: true,
+        status: true,
       },
     });
 
-    if (!user) {
+    // Conta suspensa ou banida não tem vitrine pública.
+    if (!user || user.status !== 'ACTIVE') {
       return reply.status(404).send({ error: 'Usuário não encontrado.' });
     }
 
@@ -135,7 +137,9 @@ export async function getUserProfile(
 
     const reviews = await prisma.review.findMany({
       where: { listing: { ...listingsWhere, status: 'APPROVED', isDemo: false } },
-      include: {
+      // Campos públicos só: sem id de quem avaliou nem da reserva.
+      select: {
+        id: true, rating: true, comment: true, createdAt: true, listingId: true,
         user: { select: { name: true, avatar: true } },
         listing: { select: { name: true, id: true } },
       },
@@ -143,7 +147,11 @@ export async function getUserProfile(
       take: 15,
     });
 
-    return reply.send({ user: { ...user, phone: user.accountType === 'AGENCY' || membership ? null : user.phone }, organization: membership?.organization ?? null, listings: listings.map(catalogListing), reviews });
+    // Telefone pessoal só de quem anuncia por conta própria e tem anúncio no ar (o mesmo número já
+    // aparece no anúncio para o WhatsApp). Cliente, imobiliária e integrante de equipe: nunca.
+    const showPhone = user.accountType !== 'AGENCY' && !membership && listings.length > 0;
+    const { status: _status, ...publicUser } = user;
+    return reply.send({ user: { ...publicUser, phone: showPhone ? user.phone : null }, organization: membership?.organization ?? null, listings: listings.map(catalogListing), reviews });
   } catch (error) {
     console.error('Erro ao buscar perfil:', error);
     return reply.status(500).send({ error: 'Erro ao buscar perfil de usuário.' });

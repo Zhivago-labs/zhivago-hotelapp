@@ -52,7 +52,7 @@ export async function sendResetPasswordEmail(to: string, token: string) {
         <p>Você solicitou a redefinição da sua senha no Zhivago.</p>
         <p>Utilize o código abaixo no aplicativo para criar uma nova senha:</p>
         <h1 style="color: #ff385c; letter-spacing: 5px;">${token}</h1>
-        <p><small>Este código é válido por 1 hora.</small></p>
+        <p><small>Este código é válido por 15 minutos.</small></p>
         <br/>
         <p>Se você não solicitou isso, ignore este e-mail.</p>
       </div>

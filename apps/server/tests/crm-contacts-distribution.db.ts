@@ -27,7 +27,7 @@ const marina = await mk('marina', '(31) 99876-5432', `Marina ${tag}`);
 const marina2 = await mk('marina2', '(11) 91111-2222', `Marina ${tag}`);
 const c3 = await mk('c3'), c4 = await mk('c4'), c5 = await mk('c5'), c6 = await mk('c6'), c7 = await mk('c7');
 
-const org = await prisma.organization.create({ data: { name: `Imob ${tag}`, document: '1' } });
+const org = await prisma.organization.create({ data: { name: `Imob ${tag}`, document: '1', verified: true } });
 const otherOrg = await prisma.organization.create({ data: { name: `Outra ${tag}`, document: '2' } });
 const mem = async (user: { id: string }, role: string, organizationId = org.id, createdAt?: Date) =>
   prisma.organizationMember.create({ data: { userId: user.id, role, organizationId, ...(createdAt ? { createdAt } : {}) } });
@@ -227,7 +227,7 @@ try {
   assert.equal((await open(res.json().leadId))?.brokerId, mB.id, 'corretor que registra fica com a oportunidade');
   assert.equal((await call(brokerB, 'POST', '/leads', { listingId: LR.id, email: `ninguem.${tag}@test.local`, source: 'PHONE' })).statusCode, 404);
 
-  // ── Saída de integrante: andamento redistribui ou vai à fila; encerrado preserva ────────────
+  // ── Saída de integrante: andamento redistribui ou vai à fila; encerrado guarda histórico ────────────
   await prisma.organization.update({ where: { id: org.id }, data: { leadDistributionMode: 'MANUAL' } });
   await prisma.organizationMember.update({ where: { id: mOwner.id }, data: { receiveLeads: false } });
   const aOpen = await prisma.leadAssignment.findMany({ where: { brokerId: mA.id, unassignedAt: null }, include: { lead: true } });
@@ -236,7 +236,11 @@ try {
   assert.ok(aActive.length && aClosed.length, 'cenário tem leads em andamento e encerrados');
   res = await call(owner, 'DELETE', `/organizations/members/${brokerA.id}`);
   assert.equal(res.statusCode, 200);
-  for (const leadId of aClosed) assert.equal((await open(leadId))?.brokerId, mA.id, 'encerrado preserva atribuição de encerramento');
+  for (const leadId of aClosed) {
+    // Encerrada: histórico preservado, mas quem saiu deixa de ser o responsável atual (cliente que volta não cai com ele).
+    assert.notEqual((await open(leadId))?.brokerId, mA.id, 'encerrado não fica com quem saiu');
+    assert.ok(await prisma.leadAssignment.findFirst({ where: { leadId, brokerId: mA.id } }), 'histórico da atribuição preservado');
+  }
   for (const leadId of aActive) {
     const cur = await open(leadId);
     assert.notEqual(cur?.brokerId, mA.id);

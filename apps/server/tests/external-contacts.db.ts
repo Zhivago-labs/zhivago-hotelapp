@@ -20,7 +20,7 @@ const [owner, brokerA, brokerB, assistant, outsider] = await Promise.all(['owner
 const phoneDigits = `319${String(Date.now()).slice(-8)}`;
 const customer = await mk('cliente', `(${phoneDigits.slice(0, 2)}) ${phoneDigits.slice(2, 7)}-${phoneDigits.slice(7)}`);
 
-const org = await prisma.organization.create({ data: { name: `Imob ${tag}`, document: tag } });
+const org = await prisma.organization.create({ data: { name: `Imob ${tag}`, document: tag, verified: true } });
 const otherOrg = await prisma.organization.create({ data: { name: `Outra ${tag}`, document: `${tag}b` } });
 const mem = (u: { id: string }, role: string, organizationId = org.id) => prisma.organizationMember.create({ data: { userId: u.id, role, organizationId } });
 const mOwner = await mem(owner, 'OWNER');

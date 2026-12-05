@@ -130,7 +130,13 @@ export async function getMyOrganization(
     return reply.status(404).send({ error: 'Você não pertence a nenhuma organização.' });
   }
 
-  return reply.send({ role: membership.role, organization: { ...membership.organization, hasSeason: membership.organization.listings.length > 0 } });
+  // Código de entrada, CNPJ e estado interno da distribuição: só proprietário e administrador.
+  const { joinCode, document, leadRoundRobinCursor, ...organization } = membership.organization;
+  const manages = membership.role === 'OWNER' || membership.role === 'ADMIN';
+  return reply.send({
+    role: membership.role,
+    organization: { ...organization, ...(manages ? { joinCode, document, leadRoundRobinCursor } : {}), hasSeason: organization.listings.length > 0 },
+  });
 }
 
 // ─── CONVITES (caminho único: sempre OrganizationInvite → aceito → OrganizationMember) ───────
