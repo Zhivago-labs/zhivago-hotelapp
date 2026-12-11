@@ -188,6 +188,9 @@ export async function getListingById(
         organization: {
           select: {
             id: true, name: true, logo: true, verified: true, createdAt: true,
+            // WhatsApp comercial da vitrine (Configurações › Imobiliária): é o destino do botão
+            // "WhatsApp" nos anúncios da imobiliária, que não têm `owner` com telefone.
+            whatsapp: true,
             _count: { select: { listings: { where: { status: 'APPROVED', isDemo: false } } } },
           },
         },

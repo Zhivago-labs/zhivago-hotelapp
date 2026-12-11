@@ -24,6 +24,8 @@ const INCLUDE = {
   listing: { select: { id: true, name: true } },
   responsible: { select: { id: true, user: { select: { name: true } } } },
   createdBy: { select: { id: true, user: { select: { name: true } } } },
+  // Veio de uma ficha de interesse preenchida pelo próprio cliente.
+  interestForm: { select: { id: true, submittedAt: true } },
 } satisfies Prisma.ExternalContactInclude;
 
 const isManager = (m: OrganizationMember) => (LEAD_MANAGE_ROLES as readonly string[]).includes(m.role);

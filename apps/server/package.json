@@ -9,7 +9,7 @@
     "build": "prisma generate && tsc",
     "start": "node dist/server.js",
     "test": "tsx --test --test-reporter=spec tests/*.test.ts src/**/*.test.ts",
-    "test:db": "tsx tests/chat-close-block.db.ts && tsx tests/crm-contacts-distribution.db.ts && tsx tests/p0-first-delivery.db.ts && tsx tests/showcase-permissions.ts && tsx tests/workspace-permissions.ts && tsx tests/org-roles-matrix.db.ts && tsx tests/booking-changes.db.ts && tsx tests/external-contacts.db.ts && tsx tests/action-queue.db.ts && tsx tests/attendance-metrics.db.ts && tsx tests/catalog-search.db.ts && tsx tests/member-transfer.db.ts && tsx tests/client-parity.db.ts && tsx tests/scale-pagination.db.ts && tsx tests/security-audit.db.ts",
+    "test:db": "tsx tests/chat-close-block.db.ts && tsx tests/crm-contacts-distribution.db.ts && tsx tests/p0-first-delivery.db.ts && tsx tests/showcase-permissions.ts && tsx tests/workspace-permissions.ts && tsx tests/org-roles-matrix.db.ts && tsx tests/booking-changes.db.ts && tsx tests/external-contacts.db.ts && tsx tests/interest-forms.db.ts && tsx tests/action-queue.db.ts && tsx tests/attendance-metrics.db.ts && tsx tests/catalog-search.db.ts && tsx tests/member-transfer.db.ts && tsx tests/client-parity.db.ts && tsx tests/scale-pagination.db.ts && tsx tests/security-audit.db.ts",
     "test:load": "tsx tests/perf/load.ts",
     "test:all": "npm test && npm run test:db"
   },

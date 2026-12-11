@@ -203,6 +203,7 @@ model Listing {
   @@index([category])
   @@index([type])
   externalContacts ExternalContact[]
+  interestForms    InterestForm[]
   @@index([operationType])
 }
 
@@ -429,6 +430,7 @@ model Organization {
   listings  Listing[]
   leads     Lead[]
   externalContacts ExternalContact[]
+  interestForms    InterestForm[]
   buildings OrganizationBuilding[]
   auditLogs OrganizationAuditLog[]
   chatBlocksMade     ChatBlock[] @relation("ChatBlockerOrganization")
@@ -466,6 +468,8 @@ model OrganizationMember {
   auditLogsAsActor OrganizationAuditLog[]
   externalContactsResponsible ExternalContact[] @relation("ExternalContactResponsible")
   externalContactsCreated     ExternalContact[] @relation("ExternalContactCreatedBy")
+  interestFormsCreated        InterestForm[]    @relation("InterestFormCreatedBy")
+  interestFormsResponsible    InterestForm[]    @relation("InterestFormResponsible")
 
   // Empreendimentos onde este membro é o responsável exclusivo pelos Leads, ou o backup dele
   // (seções 8/9/17 da spec). Um membro pode ser dono/backup de vários empreendimentos.
@@ -752,6 +756,8 @@ model ExternalContact {
   linkedUserId String?
   linkedLeadId String?
   linkedLead   Lead?     @relation(fields: [linkedLeadId], references: [id], onDelete: SetNull)
+  // Ficha de interesse que originou este contato (o cliente preencheu o link enviado pela equipe).
+  interestForm InterestForm?
   linkedAt     DateTime?
   linkedById   String?
   archivedAt   DateTime?
@@ -761,6 +767,48 @@ model ExternalContact {
 
   @@index([organizationId, status, nextStepAt])
   @@index([responsibleId])
+}
+
+// Ficha de interesse: link de uso único que a equipe gera para um imóvel e envia ao cliente (pelo
+// WhatsApp, por exemplo). O cliente confere o imóvel e informa nome e contato; o envio vira um
+// Contato de fora do site (ExternalContact) já com o imóvel e o responsável. O link público leva só
+// o `token`; imobiliária, imóvel, corretor e canal ficam aqui no servidor.
+model InterestForm {
+  id    String @id @default(uuid())
+  token String @unique
+
+  organizationId String
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  listingId      String
+  listing        Listing      @relation(fields: [listingId], references: [id], onDelete: Cascade)
+
+  // Quem gerou o link e quem fica responsável pelo contato quando a ficha chegar.
+  createdById   String?
+  createdBy     OrganizationMember? @relation("InterestFormCreatedBy", fields: [createdById], references: [id], onDelete: SetNull)
+  responsibleId String?
+  responsible   OrganizationMember? @relation("InterestFormResponsible", fields: [responsibleId], references: [id], onDelete: SetNull)
+
+  // Para a equipe reconhecer a ficha na lista (opcional; o cliente informa os dados de verdade).
+  contactName  String?
+  contactPhone String?
+  channel      String  @default("WHATSAPP") // canal da conversa (mesmos valores do ExternalContact)
+  askVisit     Boolean @default(false)      // pede dia e período de preferência para visita
+
+  status      String    @default("PENDING") // PENDING | RECEIVED | CANCELED (vencida = PENDING com expiresAt no passado)
+  expiresAt   DateTime
+  submittedAt DateTime?
+  canceledAt  DateTime?
+
+  externalContactId String?          @unique
+  externalContact   ExternalContact? @relation(fields: [externalContactId], references: [id], onDelete: SetNull)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([organizationId, status, createdAt])
+  @@index([createdById])
+  @@index([responsibleId])
+  @@index([listingId])
 }
 
 // ─── LOG DE AÇÕES DO ADMIN (auditoria) ───────────────────────────────────────
