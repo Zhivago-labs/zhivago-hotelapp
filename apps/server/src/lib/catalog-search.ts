@@ -45,6 +45,8 @@ export const searchQuerySchema = z.object({
   vagas: int(20),
   comodidades: z.string().max(400).optional().catch(undefined),
   anunciante: z.enum(['proprietario', 'imobiliaria']).optional().catch(undefined),
+  // Vitrine da imobiliária: só os anúncios públicos dessa organização (o id é público, como no anúncio).
+  imobiliaria: z.string().uuid().optional().catch(undefined),
   ordem: z.enum(SORTS).optional().catch(undefined),
   pagina: z.coerce.number().int().min(1).max(10_000).optional().catch(undefined),
   porPagina: z.coerce.number().int().min(1).max(MAX_PAGE_SIZE).optional().catch(undefined),
@@ -64,6 +66,7 @@ export type SearchParams = {
   minParking?: number | undefined;
   amenities: string[];
   advertiser?: 'proprietario' | 'imobiliaria' | undefined;
+  organizationId?: string | undefined;
   sort: (typeof SORTS)[number];
   page: number;
   pageSize: number;
@@ -123,6 +126,7 @@ export function parseSearchParams(raw: unknown): SearchParams {
     minParking: query.vagas || undefined,
     amenities: (query.comodidades ?? '').split(',').map((s) => s.trim()).filter((s) => /^[a-z_]{2,40}$/.test(s)).slice(0, 20),
     advertiser: query.anunciante,
+    organizationId: query.imobiliaria,
     sort,
     page: query.pagina ?? 1,
     pageSize: query.porPagina ?? DEFAULT_PAGE_SIZE,
@@ -185,6 +189,7 @@ type CardRow = Prisma.ListingGetPayload<{ select: typeof CATALOG_CARD_SELECT }>;
 export function buildCatalogWhere(p: SearchParams, textIds?: string[]): Prisma.ListingWhereInput {
   const and: Prisma.ListingWhereInput[] = [PUBLIC_CATALOG];
   if (p.ids) and.push({ id: { in: p.ids } });
+  if (p.organizationId) and.push({ organizationId: p.organizationId });
   if (textIds) and.push({ id: { in: textIds } });
   if (p.type) and.push({ type: p.type });
   if (p.modality) and.push({ operationType: MODALITIES[p.modality] });

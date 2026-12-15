@@ -294,9 +294,15 @@ export async function getSimilarListings(request: FastifyRequest, reply: Fastify
   const listing = await prisma.listing.findUnique({ where: { id } });
   if (!listing || listing.isDemo || !['APPROVED', 'SOLD', 'RENTED'].includes(listing.status)) return reply.status(404).send({ error: 'Imóvel não encontrado.' });
 
+  // Vindo da vitrine (?escopo=imobiliaria), só imóveis do mesmo anunciante — derivado do próprio
+  // anúncio, nunca de um id enviado pelo navegador.
+  const { escopo } = (request.query ?? {}) as { escopo?: string };
+  const sameAdvertiser = escopo === 'imobiliaria'
+    ? (listing.organizationId ? { organizationId: listing.organizationId } : { ownerId: listing.ownerId ?? '__none__' })
+    : {};
   // Nunca sugerir modalidade comercial incompatível (seção 94) — filtro rígido, não só pontuação.
   const candidates = await prisma.listing.findMany({
-    where: { id: { not: id }, status: 'APPROVED', isDemo: false, operationType: listing.operationType },
+    where: { id: { not: id }, status: 'APPROVED', isDemo: false, operationType: listing.operationType, ...sameAdvertiser },
     include: PUBLIC_LISTING_INCLUDE,
     take: SIMILAR_LISTINGS_CANDIDATE_POOL,
     orderBy: { createdAt: 'desc' },

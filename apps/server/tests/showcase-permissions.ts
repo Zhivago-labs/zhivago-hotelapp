@@ -8,6 +8,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { prisma } from '../src/lib/prisma.js';
 import { usersRoutes } from '../src/routes/users.routes.js';
+import { ownsStoredCover } from '../src/lib/storage.js';
 
 // Isolated authorization regression: never connects to the configured database.
 const app = Fastify();
@@ -79,11 +80,13 @@ try {
     const { url } = res.json() as { url: string };
     assert.match(url, new RegExp(`/uploads/showcase-${kind}-org-own-\\d+\\.webp$`));
     const saved = path.join(uploadsDir, path.basename(url));
+    assert.equal(await ownsStoredCover(url, 'org-own'), kind === 'cover');
     const meta = await sharp(await fs.readFile(saved)).metadata();
     assert.equal(meta.format, 'webp');
     if (kind === 'logo') assert.deepEqual([meta.width, meta.height], [400, 400]);
     else assert.equal(meta.width, 900, 'cover keeps size when smaller than 1600');
     await fs.unlink(saved);
+    if (kind === 'cover') assert.equal(await ownsStoredCover(url, 'org-own'), false, 'arquivo removido');
   }
   assert.equal(writes.length, writesBefore, 'upload must not write to the showcase before Save');
 

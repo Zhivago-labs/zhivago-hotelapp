@@ -18,6 +18,7 @@ import { offersRoutes } from './routes/offers.routes.js';
 import { organizationsRoutes } from './routes/organizations.routes.js';
 import { leadsRoutes } from './routes/leads.routes.js';
 import { interestFormsRoutes } from './routes/interest-forms.routes.js';
+import { showcaseRoutes } from './routes/showcase.routes.js';
 import { registerContract } from './routes/contract.routes.js';
 import { Server as SocketIOServer } from 'socket.io';
 import { setupSocket } from './socket.js';
@@ -89,6 +90,7 @@ app.register(offersRoutes);
 app.register(organizationsRoutes);
 app.register(leadsRoutes);
 app.register(interestFormsRoutes);
+app.register(showcaseRoutes);
 // Versão do contrato com os clientes em toda resposta + GET /contract (lib/api-contract.ts).
 registerContract(app);
 

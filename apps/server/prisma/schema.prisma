@@ -435,9 +435,55 @@ model Organization {
   auditLogs OrganizationAuditLog[]
   chatBlocksMade     ChatBlock[] @relation("ChatBlockerOrganization")
   chatBlocksReceived ChatBlock[] @relation("ChatBlockedOrganization")
+  showcase           OrganizationShowcase?
+  showcaseStats      ShowcaseDailyStat[]
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
+}
+
+// ─── VITRINE PERSONALIZÁVEL (Minha vitrine) ──────────────────────────────────
+// Aparência e blocos da página pública da imobiliária. `draft` é o que a equipe edita; `published`
+// é o que o visitante vê (null = nunca publicada: a página usa a apresentação padrão derivada dos
+// dados públicos da organização). Ambos seguem o schema versionado de lib/showcase.ts. Dados
+// operacionais (nome, logo, descrição, contatos, estoque, equipe ativa) continuam AO VIVO nas fontes
+// atuais — aqui só ficam escolhas de apresentação e referências (ids, URLs de imagem).
+model OrganizationShowcase {
+  id             String       @id @default(uuid())
+  organizationId String       @unique
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  // Endereço curto /i/{slug}: normalizado (minúsculas, sem acento), único no banco. Fica fixo depois
+  // da primeira publicação (não há aliases) e não muda sozinho com o nome da empresa.
+  slug String? @unique
+  slugPublished Boolean @default(false)
+
+  draft            Json
+  // Salvar, publicar e descartar avançam a mesma revisão usada pelos editores.
+  draftVersion     Int       @default(1)
+  draftUpdatedAt   DateTime  @default(now())
+  draftUpdatedById String?   // userId
+
+  published        Json?
+  publishedVersion Int?      // draftVersion que foi publicada (igual a draftVersion = nada pendente)
+  publishedAt      DateTime?
+  publishedById    String?   // userId
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
+
+// Contadores agregados da vitrine por empresa, dia (America/Sao_Paulo) e evento. Sem IP, sem
+// visitante, sem dado pessoal: só "quantas vezes". VIEW = página aberta (não é visitante único);
+// WHATSAPP_CLICK = clique no botão (não confirma mensagem, conversa nem lead).
+model ShowcaseDailyStat {
+  organizationId String
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  day            DateTime     @db.Date
+  event          String       // VIEW | WHATSAPP_CLICK
+  count          Int          @default(0)
+
+  @@id([organizationId, day, event])
 }
 
 model OrganizationMember {

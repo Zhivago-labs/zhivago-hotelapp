@@ -3,7 +3,7 @@ import { prisma } from '../lib/prisma.js';
 import { validationIssues } from '../lib/validation.js';
 import { z } from 'zod';
 import sharp from 'sharp';
-import { saveUpload } from '../lib/storage.js';
+import { ownsStoredCover, saveUpload } from '../lib/storage.js';
 import { effectiveBookingPrice, bookingPhase } from '../lib/bookings.js';
 import { myListingsWhere } from './listings.controller.js';
 import { catalogListing } from '../lib/catalog-listing.js';
@@ -491,6 +491,12 @@ export async function updateShowcase(request: FastifyRequest, reply: FastifyRepl
   if ('error' in target) return reply.status(403).send({ error: target.error });
   const { name, logo, coverUrl, description, publicLocation, phone, email, ...companyDetails } = parsed.data;
   if (target.organizationId) {
+    if (coverUrl) {
+      const current = await prisma.organization.findUniqueOrThrow({ where: { id: target.organizationId }, select: { coverUrl: true } });
+      if (coverUrl !== current.coverUrl && !(await ownsStoredCover(coverUrl, target.organizationId))) {
+        return reply.status(400).send({ error: 'Use uma capa enviada pela própria imobiliária.' });
+      }
+    }
     await prisma.organization.update({ where: { id: target.organizationId }, data: {
       name, logo, coverUrl, description, publicLocation, phone, email,
       ...(companyDetails.legalName !== undefined ? { legalName: companyDetails.legalName } : {}),
