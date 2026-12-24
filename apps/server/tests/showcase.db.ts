@@ -118,12 +118,12 @@ try {
   // ── Salvar rascunho: persiste para o editor, invisível ao público ─────────────────────────
   const cover = `https://x.test/uploads/showcase-cover-${orgA.id}-1765000000000.webp`;
   await prisma.organization.update({ where: { id: orgA.id }, data: { coverUrl: cover } }); // capa legada já cadastrada
-  const draft1 = { ...base, appearance: { ...base.appearance, title: 'Santa Rosa em Ipatinga', accentColor: '#0F766E', coverUrl: cover }, featuredListingIds: [a1.id, a2.id, aDraft.id], teamMemberIds: [mBroker.id], areas: ['Centro', 'Bom Retiro'] };
+  const draft1 = { ...base, appearance: { ...base.appearance, title: 'Santa Rosa em Ipatinga', coverUrl: cover }, theme: { ...base.theme, primary: '#0F766E' }, featuredListingIds: [a1.id, a2.id, aDraft.id], teamMemberIds: [mBroker.id], areas: ['Centro', 'Bom Retiro'] };
   r = await save(ownerA, draft1, `  Santa ${tag}  `, 0);
   assert.equal(r.status, 200, JSON.stringify(r.body));
   assert.equal(r.body.state, 'DRAFT_NEVER_PUBLISHED');
   assert.equal(r.body.slug, slugA, 'normalizado');
-  assert.equal(r.body.draft.appearance.accentColor, '#0f766e');
+  assert.equal(r.body.draft.theme.primary, '#0f766e');
   assert.equal(r.body.draftVersion, 1);
   assert.deepEqual(r.body.preview.featured.map((l: any) => l.id), [a1.id, a2.id], 'prévia sem o rascunho de anúncio');
   assert.ok(r.body.preview.warnings.some((w: any) => w.code === 'FEATURED_UNAVAILABLE'));
@@ -258,6 +258,131 @@ try {
   assert.equal(typeof stats.body.company.chatLeads, 'number');
   assert.equal((await call(ownerB, 'GET', '/organizations/showcase/stats')).body.showcase.views, null, 'sem medição: sem dados');
   assert.equal(await leadsOf(), leadsBefore, 'ver a vitrine e clicar no WhatsApp não cria lead');
+
+  // ── Versão 1 gravada antes dos templates: mesma página, e o painel antigo ainda consegue salvar ──
+  const v1 = {
+    schemaVersion: 1,
+    appearance: { title: 'Página antiga', subtitle: null, accentColor: '#0f766e', ctaLabel: null, primaryAction: 'listings', coverUrl: null, coverMobileUrl: null, coverFocusX: 50, coverFocusY: 50, coverText: true },
+    sections: ['hero', 'team', 'catalog', 'about', 'featured', 'contact'].map((type) => ({ type, visible: true })),
+    featuredListingIds: [], teamMemberIds: [mOwnerB.id], areas: ['Centro'],
+  };
+  await prisma.organizationShowcase.deleteMany({ where: { organizationId: orgB.id } });
+  await prisma.organizationShowcase.create({ data: { organizationId: orgB.id, draft: v1, published: v1, draftVersion: 3, publishedVersion: 3 } });
+  const pageB = () => call(null, 'GET', `/public/showcases/by-user/${ownerB.id}`);
+  const old = (await pageB()).body;
+  assert.equal(old.isDefault, false, 'versão 1 continua sendo a página publicada');
+  assert.deepEqual([old.appearance.title, old.appearance.accentColor, old.theme.template, old.theme.primary], ['Página antiga', '#0f766e', 'classico', '#0f766e']);
+  assert.deepEqual(old.sections, ['hero', 'team', 'catalog', 'about']);
+  const editorB = (await call(ownerB, 'GET', '/organizations/showcase')).body;
+  assert.equal(editorB.state, 'PUBLISHED');
+  assert.deepEqual(editorB.templates.map((t: any) => t.key), ['classico', 'alto-padrao', 'minimalista', 'lancamentos']);
+  r = await save(ownerB, v1, null, 3);
+  assert.equal(r.status, 200, 'formato antigo aceito'); assert.equal(r.body.draft.schemaVersion, 2);
+
+  // ── Tema: rascunho pode ficar ilegível, publicação não ──────────────────────────────────────────
+  const draftB = r.body.draft;
+  r = await save(ownerB, { ...draftB, theme: { ...draftB.theme, template: 'alto-padrao', text: '#222222' } }, null, 4);
+  assert.equal(r.status, 200); assert.ok(r.body.preview.warnings.some((w: any) => w.code === 'LOW_CONTRAST'));
+  r = await call(ownerB, 'POST', '/organizations/showcase/publish', { baseVersion: 5 });
+  assert.equal(r.status, 400); assert.equal(r.body.field, 'theme.text');
+  assert.equal((await pageB()).body.theme.template, 'classico', 'página não muda');
+
+  // ── Vídeo da capa: só código do YouTube ──────────────────────────────────────────────
+  const withVideo = (coverYoutubeId: string) => ({ ...draftB, appearance: { ...draftB.appearance, coverKind: 'video', coverYoutubeId } });
+  r = await save(ownerB, withVideo('https://evil.test/v.mp4'), null, 5);
+  assert.equal(r.status, 400); assert.equal(r.body.field, 'appearance.coverYoutubeId');
+  r = await save(ownerB, withVideo('dQw4w9WgXcQ'), null, 5);
+  assert.equal(r.status, 200, JSON.stringify(r.body)); assert.equal(r.body.preview.appearance.coverYoutubeId, 'dQw4w9WgXcQ');
+
+  // ── Blocos ─────────────────────────────────────────────────────────────────────────
+  await prisma.organizationShowcase.deleteMany({ where: { organizationId: orgB.id } });
+  await prisma.showcaseVersion.deleteMany({ where: { organizationId: orgB.id } });
+  await prisma.listing.update({ where: { id: b1.id }, data: { bairro: 'São José ' } });
+  const b2 = await mkListing('Casa B2', orgB.id);
+  const start = (await call(ownerB, 'GET', '/organizations/showcase')).body;
+  assert.ok(start.options.districts.includes('São José') && start.options.districts.includes('Centro'));
+  const manual = { title: '', source: 'manual', modality: null, propertyType: null, city: null, district: null, listingIds: [b2.id], layout: 'grid' };
+  const block = (idValue: string, type: string, data: object, visible = true) => ({ id: idValue, type, visible, data });
+  const full = { ...start.draft, sections: [...start.draft.sections,
+    block('b1', 'banner', { title: 'Feirão', text: 'Linha 1\nLinha 2', imageUrl: null, ctaLabel: 'Quero', ctaTarget: 'form', ctaUrl: null }),
+    block('b2', 'collection', { ...manual, title: 'No São José', source: 'filter', district: 'sao jose', listingIds: [] }),
+    block('b3', 'collection', manual),
+    block('b4', 'faq', { title: '', items: [{ question: 'Aceita permuta?', answer: 'Sim.' }, { question: '', answer: 'sem pergunta' }] }),
+    block('b5', 'testimonials', { title: '', showReviews: true, items: [{ author: 'Cliente', text: 'Muito bom' }] }),
+    block('b6', 'map', { title: '', address: 'Av. Brasil, 100, Ipatinga' }),
+    block('b7', 'social', { title: '', links: { instagram: 'https://www.instagram.com/outra', facebook: null, youtube: null, tiktok: null, linkedin: null } }),
+    block('b8', 'gallery', { title: '', items: [{ kind: 'youtube', youtubeId: 'dQw4w9WgXcQ', caption: '' }] }),
+    block('b9', 'differentials', { title: '', text: '', items: [] }),
+    block('b10', 'form', { title: '', text: '' }),
+  ] };
+  const preview = async (config: object, u = ownerB) => call(u, 'POST', '/organizations/showcase/preview', { config });
+  let pv = await preview(full);
+  assert.equal(pv.status, 200, JSON.stringify(pv.body));
+  const blockOf = (body: any, idValue: string) => body.blocks.find((x: any) => x.id === idValue);
+  assert.equal(blockOf(pv.body, 'b1').text, 'Linha 1\nLinha 2'); assert.equal(blockOf(pv.body, 'b1').cta.target, 'form');
+  assert.deepEqual(blockOf(pv.body, 'b2').listings.map((l: any) => l.id), [b1.id], 'bairro sem acento e com espaço');
+  assert.deepEqual(blockOf(pv.body, 'b3').listings.map((l: any) => l.id), [b2.id]);
+  assert.equal(blockOf(pv.body, 'b4').items.length, 1, 'pergunta vazia não vai à página');
+  assert.equal(blockOf(pv.body, 'b9'), undefined, 'bloco vazio some'); assert.ok(pv.body.warnings.some((w: any) => w.message.includes('Diferenciais')));
+  assert.equal(await prisma.organizationShowcase.count({ where: { organizationId: orgB.id } }), 0, 'prévia não grava');
+  assert.equal((await preview(full, brokerA)).status, 403);
+  // Isolamento: nem a prévia nem o salvamento usam imóvel de outra empresa.
+  const stolen = { ...full, sections: [...start.draft.sections, block('x', 'collection', { ...manual, listingIds: [a2.id] })] };
+  pv = await preview(stolen); assert.equal(blockOf(pv.body, 'x'), undefined);
+  r = await save(ownerB, stolen, null, 0); assert.equal(r.status, 400);
+  const only = (type: string, data: object) => ({ ...start.draft, sections: [...start.draft.sections, block('x', type, data)] });
+  for (const [type, data] of [
+    ['banner', { title: '', text: '', imageUrl: null, ctaLabel: '', ctaTarget: 'url', ctaUrl: 'javascript:alert(1)' }],
+    ['banner', { title: '', text: '', imageUrl: null, ctaLabel: '', ctaTarget: 'url', ctaUrl: 'https://10.0.0.1/x' }],
+    ['banner', { title: '', text: '', imageUrl: 'https://x.test/a.webp', ctaLabel: '', ctaTarget: 'none', ctaUrl: null }],
+    ['social', { title: '', links: { instagram: 'https://instagram.com.golpe.test/x', facebook: null, youtube: null, tiktok: null, linkedin: null } }],
+    ['faq', { title: '', items: [{ question: '<script>', answer: 'x' }] }],
+    ['html', { html: '<b>x</b>' }],
+  ] as const) assert.equal((await save(ownerB, only(type, data), null, 0)).status, 400, `${type} inválido`);
+  assert.equal((await save(ownerB, { ...full, sections: [...full.sections, block('b11', 'form', { title: '', text: '' })] }, null, 0)).status, 400, 'um formulário');
+
+  // ── Formulário → contato externo, só com a página publicada ─────────────────────────────────────
+  const lead = { name: 'Visitante Teste', phone: '(31) 97777-6666', modality: 'venda', propertyType: 'casa', region: 'Centro', bedrooms: 3, maxPrice: 500000, consent: true, campaign: 'feirao-de-natal' };
+  const sendLead = (payload: object, org = orgB.id) => call(null, 'POST', `/public/showcases/${org}/leads`, payload);
+  assert.equal((await sendLead(lead)).status, 404, 'sem publicação não há formulário');
+  r = await save(ownerB, full, null, 0); assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.equal((await sendLead(lead)).status, 404, 'rascunho não abre o formulário');
+  r = await call(ownerB, 'POST', '/organizations/showcase/publish', { baseVersion: 1 }); assert.equal(r.status, 200);
+  assert.equal(r.body.versions.length, 1);
+  assert.equal((await call(brokerA, 'POST', '/organizations/showcase/campaigns', { name: 'X1' })).status, 403);
+  const campaign = await call(ownerB, 'POST', '/organizations/showcase/campaigns', { name: 'Feirão de Natal' });
+  assert.equal(campaign.status, 201); assert.equal(campaign.body.code, 'feirao-de-natal');
+  assert.equal((await call(ownerB, 'POST', '/organizations/showcase/campaigns', { name: 'feirao de natal' })).status, 409);
+  const contacts = () => prisma.externalContact.findMany({ where: { organizationId: orgB.id } });
+  assert.equal((await sendLead({ ...lead, consent: false })).status, 400);
+  assert.equal((await sendLead({ ...lead, phone: '123' })).status, 400);
+  assert.equal((await sendLead({ ...lead, website: 'http://robo' })).status, 201); assert.equal((await contacts()).length, 0, 'robô não entra');
+  assert.equal((await sendLead(lead)).status, 201); assert.equal((await sendLead(lead)).status, 201);
+  const [saved, ...others] = await contacts();
+  assert.equal(others.length, 0, 'reenvio não duplica');
+  assert.deepEqual([saved!.channel, saved!.responsibleId, saved!.campaign, saved!.status], ['FORM', null, 'feirao-de-natal', 'OPEN']);
+  assert.ok(saved!.consentAt && saved!.consentText?.includes(orgB.name)); assert.match(saved!.interest ?? '', /Comprar · casa · 3\+ quartos · Centro · até R\$ 500\.000/);
+  assert.equal((await sendLead(lead, orgA.id)).status, 404, 'empresa sem formulário');
+  await call(null, 'POST', `/public/showcases/${orgB.id}/events/visualizacao?campanha=feirao-de-natal`);
+  await call(null, 'POST', `/public/showcases/${orgA.id}/events/visualizacao?campanha=feirao-de-natal`);
+  let ed = (await call(ownerB, 'GET', '/organizations/showcase')).body;
+  assert.deepEqual(ed.campaigns.map((c: any) => [c.views, c.forms]), [[1, 1]]);
+  assert.equal((await call(ownerB, 'GET', '/organizations/showcase/stats')).body.showcase.forms, 1);
+  const publicB = await pageB(); assert.ok(blockOf(publicB.body, 'b10')); assert.ok(!publicB.raw.includes('campaigns') && !publicB.raw.includes('versions'));
+
+  // ── Histórico e restauração ─────────────────────────────────────────────────────────
+  r = await save(ownerB, { ...ed.draft, appearance: { ...ed.draft.appearance, title: 'Segunda' }, sections: start.draft.sections }, null, ed.draftVersion);
+  r = await call(ownerB, 'POST', '/organizations/showcase/publish', { baseVersion: r.body.draftVersion });
+  assert.equal(r.body.versions.length, 2);
+  const first = r.body.versions[1];
+  await prisma.listing.delete({ where: { id: b2.id } });
+  assert.equal((await call(ownerA, 'POST', '/organizations/showcase/restore', { baseVersion: 1, versionId: first.id })).status, 404, 'versão de outra empresa');
+  r = await call(ownerB, 'POST', '/organizations/showcase/restore', { baseVersion: r.body.draftVersion, versionId: first.id });
+  assert.equal(r.status, 200, JSON.stringify(r.body)); assert.equal(r.body.state, 'DRAFT_SAVED');
+  assert.equal(r.body.draft.sections.length, full.sections.length);
+  assert.deepEqual(r.body.draft.sections.find((x: any) => x.id === 'b3').data.listingIds, [], 'imóvel excluído sai da restauração');
+  assert.equal((await pageB()).body.appearance.title, 'Segunda', 'restaurar não publica');
+  assert.equal((await call(ownerB, 'POST', '/organizations/showcase/publish', { baseVersion: r.body.draftVersion })).status, 200);
 
   console.log('showcase.db: ok');
 } finally {

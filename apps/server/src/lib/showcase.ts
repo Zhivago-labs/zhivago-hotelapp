@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { LISTING_LAYOUTS, contentBlockSchemas, id, imageUrl, optionalText, plain, youtubeCode } from './showcase-blocks.js';
 
 /**
  * Vitrine personalizável (Minha vitrine) — regras puras, sem banco.
@@ -12,7 +13,13 @@ import { z } from 'zod';
  *   imóveis, situação dos membros e permissões. Um canal removido some da página na hora.
  */
 
-export const SHOWCASE_SCHEMA_VERSION = 1;
+/**
+ * Versão 2: aparência ganhou `theme` (template, cores, fonte, logo, layouts) e capa em carrossel ou
+ * vídeo; cada bloco ganhou `id`. Vitrines gravadas na versão 1 são convertidas na leitura
+ * (`upgradeConfig`) e só passam a 2 no banco quando alguém salva. ATENÇÃO ao voltar o servidor: o
+ * código anterior não lê a versão 2 e mostraria a página padrão dessas empresas.
+ */
+export const SHOWCASE_SCHEMA_VERSION = 2;
 export const SECTION_TYPES = ['hero', 'featured', 'catalog', 'about', 'team', 'contact'] as const;
 export type SectionType = (typeof SECTION_TYPES)[number];
 export const PRIMARY_ACTIONS = ['listings', 'whatsapp'] as const;
@@ -20,19 +27,83 @@ export type PrimaryAction = (typeof PRIMARY_ACTIONS)[number];
 export const MAX_FEATURED = 6;
 export const MAX_TEAM = 30;
 export const MAX_AREAS = 12;
+export const MAX_SECTIONS = 24;
+export const MAX_COLLECTIONS = 6;
+/** Imagens do carrossel além da capa principal. */
+export const MAX_COVER_SLIDES = 4;
 
-/** Texto de conteúdo: sem marcação nem caracteres de controle (o site sempre exibe como texto puro). */
-const plain = (max: number) =>
-  z
-    .string()
-    .trim()
-    .max(max)
-    .refine((value) => !/[<>]/.test(value), 'Use apenas texto, sem marcação.')
-    .refine((value) => !/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/.test(value), 'Texto com caracteres inválidos.')
-    .transform((value) => value.replace(/\s+/g, ' '));
-const optionalText = (max: number) => plain(max).nullable().transform((value) => (value ? value : null));
-const imageUrl = z.string().trim().max(2048).url().refine((value) => /^https?:\/\//i.test(value)).nullable();
-const id = z.string().trim().min(1).max(64).regex(/^[\w-]+$/);
+// ─── Templates e tema ─────────────────────────────────────────────────────────────────────────
+
+export const FONT_KEYS = ['padrao', 'elegante', 'classica', 'moderna'] as const;
+export const COVER_KINDS = ['image', 'carousel', 'video'] as const;
+export const TEMPLATE_KEYS = ['classico', 'alto-padrao', 'minimalista', 'lancamentos'] as const;
+export type TemplateKey = (typeof TEMPLATE_KEYS)[number];
+
+export type ShowcaseTheme = {
+  template: TemplateKey;
+  /** null = a cor do template. */
+  primary: string | null;
+  secondary: string | null;
+  background: string | null;
+  text: string | null;
+  font: (typeof FONT_KEYS)[number];
+  logoSize: 'small' | 'medium' | 'large';
+  titleAlign: 'left' | 'center';
+  coverHeight: 'low' | 'medium' | 'high';
+  featuredLayout: (typeof LISTING_LAYOUTS)[number];
+  catalogLayout: (typeof LISTING_LAYOUTS)[number];
+};
+type ThemeColors = { primary: string; secondary: string; background: string; text: string };
+
+/** Fonte única dos templates: o painel recebe esta lista pela API. O Clássico é a página de sempre. */
+export const SHOWCASE_TEMPLATES: { key: TemplateKey; name: string; description: string; colors: ThemeColors; layout: Omit<ShowcaseTheme, 'template' | keyof ThemeColors> }[] = [
+  {
+    key: 'classico', name: 'Clássico', description: 'Claro e direto, no estilo do Zhivago.',
+    colors: { primary: '#e61e4d', secondary: '#64748b', background: '#f8fafc', text: '#0f172a' },
+    layout: { font: 'padrao', logoSize: 'medium', titleAlign: 'left', coverHeight: 'medium', featuredLayout: 'grid', catalogLayout: 'grid' },
+  },
+  {
+    key: 'alto-padrao', name: 'Alto Padrão', description: 'Fundo escuro, dourado e títulos elegantes.',
+    colors: { primary: '#c9a45c', secondary: '#8f7a52', background: '#14120f', text: '#f5efe6' },
+    layout: { font: 'elegante', logoSize: 'large', titleAlign: 'center', coverHeight: 'high', featuredLayout: 'list', catalogLayout: 'grid' },
+  },
+  {
+    key: 'minimalista', name: 'Minimalista', description: 'Branco, preto e bastante respiro.',
+    colors: { primary: '#111111', secondary: '#9ca3af', background: '#ffffff', text: '#111111' },
+    layout: { font: 'moderna', logoSize: 'small', titleAlign: 'left', coverHeight: 'low', featuredLayout: 'grid', catalogLayout: 'list' },
+  },
+  {
+    key: 'lancamentos', name: 'Lançamentos', description: 'Cores vivas e destaques em carrossel.',
+    colors: { primary: '#1d4ed8', secondary: '#f59e0b', background: '#ffffff', text: '#101828' },
+    layout: { font: 'moderna', logoSize: 'medium', titleAlign: 'center', coverHeight: 'high', featuredLayout: 'carousel', catalogLayout: 'grid' },
+  },
+];
+const templateOf = (key: TemplateKey) => SHOWCASE_TEMPLATES.find((t) => t.key === key)!;
+
+/** Tema de um template, sem cor própria: trocar de template não mexe em textos, imagens nem blocos. */
+export function templateTheme(key: TemplateKey): ShowcaseTheme {
+  return { template: key, primary: null, secondary: null, background: null, text: null, ...templateOf(key).layout };
+}
+
+/** Tema pronto para exibir: cor escolhida ou a do template. */
+export function resolveTheme(theme: ShowcaseTheme) {
+  const { colors } = templateOf(theme.template);
+  return {
+    ...theme,
+    primary: theme.primary ?? colors.primary,
+    secondary: theme.secondary ?? colors.secondary,
+    background: theme.background ?? colors.background,
+    text: theme.text ?? colors.text,
+  };
+}
+
+/** Texto ilegível sobre o fundo escolhido impede a publicação (WCAG AA, 4,5:1). */
+export function themeIssue(theme: ShowcaseTheme): string | null {
+  const { background, text } = resolveTheme(theme);
+  return contrastRatio(background, text) < 4.5 ? 'O texto fica difícil de ler sobre esse fundo. Escolha cores com mais contraste para publicar.' : null;
+}
+
+const color = z.string().regex(/^#[0-9a-fA-F]{6}$/).transform((value) => value.toLowerCase()).nullable();
 const percent = z.number().int().min(0).max(100);
 
 export const showcaseConfigSchema = z
@@ -42,11 +113,15 @@ export const showcaseConfigSchema = z
       .object({
         title: optionalText(120),
         subtitle: optionalText(200),
-        accentColor: z.string().regex(/^#[0-9a-fA-F]{6}$/).transform((value) => value.toLowerCase()).nullable(),
         ctaLabel: optionalText(40),
         primaryAction: z.enum(PRIMARY_ACTIONS),
+        coverKind: z.enum(COVER_KINDS),
+        /** Capa principal: também é a primeira do carrossel e a imagem de espera do vídeo. */
         coverUrl: imageUrl,
         coverMobileUrl: imageUrl,
+        coverSlides: z.array(imageUrl.unwrap()).max(MAX_COVER_SLIDES),
+        /** Só o código do vídeo no YouTube: o site monta o endereço, nunca um link livre. */
+        coverYoutubeId: youtubeCode.nullable(),
         coverFocusX: percent,
         coverFocusY: percent,
         /** false = a imagem já traz o texto: nada é escrito por cima dela. */
@@ -55,11 +130,33 @@ export const showcaseConfigSchema = z
         showResponsible: z.boolean().default(true),
       })
       .strict(),
+    theme: z
+      .object({
+        template: z.enum(TEMPLATE_KEYS),
+        primary: color,
+        secondary: color,
+        background: color,
+        text: color,
+        font: z.enum(FONT_KEYS),
+        logoSize: z.enum(['small', 'medium', 'large']),
+        titleAlign: z.enum(['left', 'center']),
+        coverHeight: z.enum(['low', 'medium', 'high']),
+        featuredLayout: z.enum(LISTING_LAYOUTS),
+        catalogLayout: z.enum(LISTING_LAYOUTS),
+      })
+      .strict(),
+    /** Blocos de sempre (no máximo um de cada, conteúdo automático) e os adicionados pela empresa. */
     sections: z
-      .array(z.object({ type: z.enum(SECTION_TYPES), visible: z.boolean() }).strict())
-      .length(SECTION_TYPES.length)
-      .refine((list) => new Set(list.map((s) => s.type)).size === list.length, 'Cada bloco aparece uma vez.')
+      .array(z.discriminatedUnion('type', [z.object({ id, type: z.enum(SECTION_TYPES), visible: z.boolean() }).strict(), ...contentBlockSchemas]))
+      .min(1)
+      .max(MAX_SECTIONS, `Use até ${MAX_SECTIONS} seções.`)
+      .refine((list) => new Set(list.map((s) => s.id)).size === list.length, 'Bloco repetido.')
+      .refine((list) => SECTION_TYPES.every((type) => list.filter((s) => s.type === type).length <= 1), 'Este bloco só pode aparecer uma vez.')
+      .refine((list) => list.filter((s) => s.type === 'form').length <= 1, 'Use um formulário por página.')
+      .refine((list) => list.filter((s) => s.type === 'collection').length <= MAX_COLLECTIONS, `Use até ${MAX_COLLECTIONS} coleções.`)
       .refine((list) => list[0]?.type === 'hero' && list[0].visible, 'A apresentação fica sempre no topo.'),
+    /** Google e prévia de links. Vazio = título, subtítulo e capa da página. */
+    seo: z.object({ title: optionalText(70), description: optionalText(170), imageUrl }).strict(),
     featuredListingIds: z.array(id).max(MAX_FEATURED).refine((list) => new Set(list).size === list.length, 'Imóvel repetido nos destaques.'),
     teamMemberIds: z.array(id).max(MAX_TEAM).refine((list) => new Set(list).size === list.length, 'Membro repetido na equipe.'),
     areas: z
@@ -78,26 +175,69 @@ export function defaultShowcaseConfig(input: { coverUrl?: string | null; activeM
     appearance: {
       title: null,
       subtitle: null,
-      accentColor: null,
       ctaLabel: null,
       primaryAction: 'listings',
+      coverKind: 'image',
       coverUrl: input.coverUrl ?? null,
       coverMobileUrl: null,
+      coverSlides: [],
+      coverYoutubeId: null,
       coverFocusX: 50,
       coverFocusY: 50,
       coverText: true,
       showResponsible: true,
     },
-    sections: SECTION_TYPES.map((type) => ({ type, visible: true })),
+    theme: templateTheme('classico'),
+    sections: SECTION_TYPES.map((type) => ({ id: type, type, visible: true })),
+    seo: { title: null, description: null, imageUrl: null },
     featuredListingIds: [],
     teamMemberIds: (input.activeMemberIds ?? []).slice(0, MAX_TEAM),
     areas: [],
   };
 }
 
+/** Todas as imagens da configuração, com o campo de origem (o servidor confere se são da empresa). */
+export function configImages(config: ShowcaseConfig): { field: string; url: string }[] {
+  const { appearance, seo, sections } = config;
+  const list: { field: string; url: string | null }[] = [
+    { field: 'appearance.coverUrl', url: appearance.coverUrl },
+    { field: 'appearance.coverMobileUrl', url: appearance.coverMobileUrl },
+    ...appearance.coverSlides.map((url) => ({ field: 'appearance.coverSlides', url })),
+    { field: 'seo.imageUrl', url: seo.imageUrl },
+  ];
+  sections.forEach((section, index) => {
+    if (section.type === 'banner') list.push({ field: `sections.${index}`, url: section.data.imageUrl });
+    if (section.type === 'gallery') for (const item of section.data.items) if (item.kind === 'image') list.push({ field: `sections.${index}`, url: item.url });
+  });
+  return list.filter((item): item is { field: string; url: string } => !!item.url);
+}
+
+/** Imóveis escolhidos à mão: destaques e coleções manuais. */
+export function configListingIds(config: ShowcaseConfig): { field: string; id: string }[] {
+  return [
+    ...config.featuredListingIds.map((listingId) => ({ field: 'featuredListingIds', id: listingId })),
+    ...config.sections.flatMap((section, index) => (section.type === 'collection' ? section.data.listingIds.map((listingId) => ({ field: `sections.${index}`, id: listingId })) : [])),
+  ];
+}
+
+/** Versão 1 → 2, com a mesma aparência de antes. Outros valores seguem como vieram (o esquema decide). */
+export function upgradeConfig(value: unknown): unknown {
+  const old = value as { schemaVersion?: unknown; appearance?: Record<string, unknown>; sections?: unknown } | null;
+  if (old?.schemaVersion !== 1 || !old.appearance || !Array.isArray(old.sections)) return value;
+  const { accentColor = null, ...appearance } = old.appearance;
+  return {
+    ...old,
+    schemaVersion: 2,
+    appearance: { ...appearance, coverKind: 'image', coverSlides: [], coverYoutubeId: null },
+    theme: { ...templateTheme('classico'), primary: accentColor },
+    seo: { title: null, description: null, imageUrl: null },
+    sections: old.sections.map((section: { type?: unknown }) => ({ ...section, id: section?.type })),
+  };
+}
+
 /** Lê uma configuração gravada (JSON do banco). Inválida ou de versão desconhecida → null. */
 export function readShowcaseConfig(value: unknown): ShowcaseConfig | null {
-  const parsed = showcaseConfigSchema.safeParse(value);
+  const parsed = showcaseConfigSchema.safeParse(upgradeConfig(value));
   return parsed.success ? parsed.data : null;
 }
 

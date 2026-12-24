@@ -5,19 +5,29 @@ import { prisma } from '../lib/prisma.js';
 import { ownsStoredCover } from '../lib/storage.js';
 import { CATALOG_CARD_SELECT, PUBLIC_CATALOG, catalogCard } from '../lib/catalog-search.js';
 import {
-  MAX_FEATURED,
   ROLE_LABELS,
   SHOWCASE_EVENTS,
+  SHOWCASE_TEMPLATES,
   STAT_PERIODS,
   defaultShowcaseConfig,
   normalizeSlug,
   readShowcaseConfig,
+  resolveTheme,
   showcaseConfigSchema,
   slugIssue,
+  themeIssue,
+  upgradeConfig,
+  configImages,
+  configListingIds,
+  SECTION_TYPES,
   whatsappDigits,
   type SectionType,
   type ShowcaseConfig,
 } from '../lib/showcase.js';
+import { CAMPAIGN_CODE, MAX_CAMPAIGNS, MAX_COLLECTION, foldPlace, type BlockType } from '../lib/showcase-blocks.js';
+import { isPhoneWithAreaCode } from '../lib/interest-forms.js';
+import { LEAD_MANAGE_ROLES } from '../lib/leads.js';
+import { sendNotification } from '../services/notification.service.js';
 
 type OrgMembership = { id: string; organizationId: string; role: string; userId: string };
 const membershipOf = (request: FastifyRequest) => (request as FastifyRequest & { orgMembership: OrgMembership }).orgMembership;
@@ -28,6 +38,8 @@ const ORG_PUBLIC_SELECT = {
 } satisfies Prisma.OrganizationSelect;
 type OrgPublic = Prisma.OrganizationGetPayload<{ select: typeof ORG_PUBLIC_SELECT }>;
 
+/** Versões publicadas guardadas por empresa. */
+const MAX_VERSIONS = 20;
 const MODALITY_KEYS = { SALE: 'venda', MONTHLY_RENT: 'aluguel', DAILY_RENT: 'temporada' } as const;
 
 /** Membros ativos com o que pode ir a público: nome, foto e função (nunca e-mail ou login). */
@@ -37,6 +49,40 @@ async function activeMembers(organizationId: string) {
     orderBy: { createdAt: 'asc' },
     select: { id: true, role: true, userId: true, user: { select: { name: true, avatar: true } } },
   });
+}
+
+const isCore = (type: string): type is SectionType => (SECTION_TYPES as readonly string[]).includes(type);
+const BLOCK_LABELS: Record<SectionType | BlockType, string> = {
+  hero: 'Apresentação', featured: 'Destaques', catalog: 'Catálogo', about: 'Sobre', team: 'Equipe', contact: 'Contato',
+  banner: 'Banner', collection: 'Coleção de imóveis', gallery: 'Galeria', differentials: 'Diferenciais', testimonials: 'Depoimentos',
+  faq: 'Perguntas frequentes', map: 'Mapa', social: 'Redes sociais', form: 'Encontre meu imóvel',
+};
+/** O mesmo texto que o visitante lê é guardado junto do contato. */
+const consentText = (name: string) => `Autorizo ${name} a entrar em contato comigo sobre imóveis com os dados que informei.`;
+
+type PlaceRow = { bairro: string | null; cidade: string | null };
+/** Cidades e bairros que existem nos anúncios públicos da empresa. */
+function publicPlaces(organizationId: string): Promise<PlaceRow[]> {
+  return prisma.listing.findMany({ where: { AND: [PUBLIC_CATALOG, { organizationId }] }, distinct: ['cidade', 'bairro'], select: { cidade: true, bairro: true } });
+}
+
+/** Imóveis de uma coleção: sempre públicos e da própria empresa, mesmo que a configuração peça outros. */
+async function collectionListings(organizationId: string, data: Extract<ShowcaseConfig['sections'][number], { type: 'collection' }>['data'], places: PlaceRow[]) {
+  const own = { AND: [PUBLIC_CATALOG, { organizationId }] } satisfies Prisma.ListingWhereInput;
+  if (data.source === 'manual') {
+    if (!data.listingIds.length) return [];
+    const rows = await prisma.listing.findMany({ where: { ...own, id: { in: data.listingIds } }, select: CATALOG_CARD_SELECT });
+    const byId = new Map(rows.map((row) => [row.id, row]));
+    return data.listingIds.flatMap((listingId) => { const row = byId.get(listingId); return row ? [catalogCard(row)] : []; });
+  }
+  const where: Prisma.ListingWhereInput = { ...own };
+  if (data.modality) where.operationType = { venda: 'SALE', aluguel: 'MONTHLY_RENT', temporada: 'DAILY_RENT' }[data.modality];
+  if (data.propertyType) where.type = data.propertyType;
+  // As grafias cadastradas variam (“Centro”, “centro ”): compara sem acento e busca todas elas.
+  if (data.city) where.cidade = { in: places.flatMap((p) => (p.cidade && foldPlace(p.cidade) === foldPlace(data.city) ? [p.cidade] : [])) };
+  if (data.district) where.bairro = { in: places.flatMap((p) => (p.bairro && foldPlace(p.bairro) === foldPlace(data.district) ? [p.bairro] : [])) };
+  const rows = await prisma.listing.findMany({ where, select: CATALOG_CARD_SELECT, orderBy: [{ createdAt: 'desc' }, { id: 'asc' }], take: MAX_COLLECTION });
+  return rows.map((row) => catalogCard(row));
 }
 
 /**
@@ -87,6 +133,7 @@ export async function buildShowcaseView(org: OrgPublic, config: ShowcaseConfig, 
   const hasChannel = !!(whatsapp || contact.phone || contact.email);
   const owner = members.find((m) => m.role === 'OWNER');
 
+  const publicReviews = reviews.map((r) => ({ id: r.id, rating: r.rating, comment: r.comment, createdAt: r.createdAt.toISOString(), author: r.user.name, listing: r.listing }));
   const nonEmpty: Record<SectionType, boolean> = {
     hero: true,
     featured: featured.length > 0,
@@ -95,7 +142,55 @@ export async function buildShowcaseView(org: OrgPublic, config: ShowcaseConfig, 
     team: team.length > 0,
     contact: hasChannel || !!contact.businessHours,
   };
-  const sections = config.sections.filter((s) => s.visible && nonEmpty[s.type]).map((s) => s.type);
+  const visible = config.sections.filter((s) => s.visible);
+  const sections = visible.flatMap((s) => (isCore(s.type) && nonEmpty[s.type] ? [s.type] : []));
+  const hasForm = visible.some((s) => s.type === 'form');
+  const places = visible.some((s) => s.type === 'collection' && s.data.source === 'filter') ? await publicPlaces(org.id) : [];
+  const targets = { catalog: sections.includes('catalog'), whatsapp: !!whatsapp, contact: sections.includes('contact'), form: hasForm };
+
+  // Blocos prontos para exibir, na ordem. Bloco sem conteúdo fica de fora.
+  const blocks = (await Promise.all(visible.map(async (section) => {
+    const base = { id: section.id };
+    if (isCore(section.type)) return nonEmpty[section.type] ? { ...base, type: section.type } : null;
+    switch (section.type) {
+      case 'banner': {
+        const { ctaTarget, ctaUrl, ctaLabel, ...data } = section.data;
+        const works = ctaTarget === 'url' ? !!ctaUrl : ctaTarget !== 'none' && targets[ctaTarget];
+        const cta = works && ctaLabel ? { label: ctaLabel, target: ctaTarget as Exclude<typeof ctaTarget, 'none'>, url: ctaTarget === 'url' ? ctaUrl : null } : null;
+        return data.title || data.text || data.imageUrl ? { ...base, type: section.type, ...data, cta } : null;
+      }
+      case 'collection': {
+        const listings = await collectionListings(org.id, section.data, places);
+        return listings.length ? { ...base, type: section.type, title: section.data.title || 'Seleção de imóveis', layout: section.data.layout, listings } : null;
+      }
+      case 'gallery':
+        return section.data.items.length ? { ...base, type: section.type, title: section.data.title || 'Galeria', items: section.data.items } : null;
+      case 'differentials': {
+        const items = section.data.items.filter((item) => item.title);
+        return items.length || section.data.text ? { ...base, type: section.type, title: section.data.title || 'Por que escolher a gente', text: section.data.text, items } : null;
+      }
+      case 'testimonials': {
+        const items = section.data.items.filter((item) => item.author && item.text);
+        const shown = section.data.showReviews ? publicReviews.filter((review) => review.comment) : [];
+        return items.length || shown.length ? { ...base, type: section.type, title: section.data.title || 'O que dizem os clientes', reviews: shown, items } : null;
+      }
+      case 'faq': {
+        const items = section.data.items.filter((item) => item.question && item.answer);
+        return items.length ? { ...base, type: section.type, title: section.data.title || 'Perguntas frequentes', items } : null;
+      }
+      case 'map': {
+        const address = section.data.address ?? contact.location;
+        return address ? { ...base, type: section.type, title: section.data.title || 'Onde estamos', address } : null;
+      }
+      case 'social': {
+        const links = Object.entries(section.data.links).flatMap(([network, url]) => (url ? [{ network, url }] : []));
+        return links.length ? { ...base, type: section.type, title: section.data.title || 'Redes sociais', links } : null;
+      }
+      case 'form':
+        return { ...base, type: section.type, title: section.data.title || 'Encontre meu imóvel', text: section.data.text, consent: consentText(org.name) };
+    }
+  }))).filter((block) => !!block);
+  const shownIds = new Set(blocks.map((block) => block.id));
 
   const appearance = config.appearance;
   // A ação escolhida só vale se existir: sem WhatsApp válido, o botão leva aos imóveis; sem imóveis,
@@ -111,13 +206,15 @@ export async function buildShowcaseView(org: OrgPublic, config: ShowcaseConfig, 
   if (!hasChannel) warnings.push({ code: 'NO_CHANNEL', message: 'Nenhum canal público de contato. Cadastre WhatsApp, telefone ou e-mail em Configurações.' });
   if (!whatsapp && appearance.primaryAction === 'whatsapp') warnings.push({ code: 'NO_WHATSAPP', message: 'O botão principal está como WhatsApp, mas a empresa não tem WhatsApp comercial válido.' });
   if (total === 0) warnings.push({ code: 'NO_LISTINGS', message: 'Nenhum imóvel publicado: filtros e catálogo ficam ocultos até o primeiro anúncio entrar no ar.' });
-  for (const section of config.sections) {
-    if (section.visible && !nonEmpty[section.type] && section.type !== 'catalog' && section.type !== 'contact') {
-      const label = { featured: 'Destaques', about: 'Sobre', team: 'Equipe', hero: 'Apresentação' }[section.type];
-      warnings.push({ code: 'SECTION_EMPTY', message: `O bloco “${label}” está ativo, mas não tem conteúdo e fica oculto.` });
+  for (const section of visible) {
+    if (!shownIds.has(section.id) && section.type !== 'catalog' && section.type !== 'contact') {
+      warnings.push({ code: 'SECTION_EMPTY', message: `O bloco “${BLOCK_LABELS[section.type]}” está ativo, mas não tem conteúdo e fica oculto.` });
     }
   }
 
+  const contrastIssue = themeIssue(config.theme);
+  if (contrastIssue) warnings.push({ code: 'LOW_CONTRAST', message: contrastIssue });
+  const theme = resolveTheme(config.theme);
   return {
     organization: {
       id: org.id,
@@ -134,22 +231,30 @@ export async function buildShowcaseView(org: OrgPublic, config: ShowcaseConfig, 
     appearance: {
       title: appearance.title || org.name,
       subtitle: appearance.subtitle ?? org.publicLocation ?? null,
-      accentColor: appearance.accentColor,
+      // Sites publicados antes dos templates só conhecem esta cor.
+      accentColor: theme.template === 'classico' && !config.theme.primary ? null : theme.primary,
       ctaLabel: appearance.ctaLabel,
       primaryAction,
+      coverKind: appearance.coverKind,
       coverUrl: appearance.coverUrl,
       coverMobileUrl: appearance.coverMobileUrl,
+      coverSlides: appearance.coverSlides,
+      coverYoutubeId: appearance.coverYoutubeId,
       coverFocusX: appearance.coverFocusX,
       coverFocusY: appearance.coverFocusY,
       coverText: appearance.coverText,
     },
+    theme,
+    // `sections` só com os blocos antigos: é o que um site ainda não atualizado sabe desenhar.
     sections,
+    blocks,
+    seo: config.seo,
     featured,
     team,
     areas: config.areas,
     contact,
     inventory: { total, modalities },
-    reviews: reviews.map((r) => ({ id: r.id, rating: r.rating, comment: r.comment, createdAt: r.createdAt.toISOString(), author: r.user.name, listing: r.listing })),
+    reviews: publicReviews,
     warnings,
     featuredUnavailableIds: unavailableFeatured,
   };
@@ -198,6 +303,79 @@ export async function getShowcaseByUser(request: FastifyRequest, reply: FastifyR
   return reply.send(await publicView(org, showcase));
 }
 
+const campaignCode = (value: unknown) => (typeof value === 'string' && value.length <= 40 && CAMPAIGN_CODE.test(value) ? value : null);
+
+const leadSchema = z.object({
+  name: z.string().trim().min(2, 'Informe seu nome.').max(120),
+  phone: z.string().trim().max(30).refine(isPhoneWithAreaCode, 'Informe um telefone com DDD.'),
+  email: z.string().trim().max(160).nullish().transform((v) => v || null).refine((v) => !v || z.string().email().safeParse(v).success, 'E-mail inválido.'),
+  modality: z.enum(['venda', 'aluguel', 'temporada']).nullish(),
+  propertyType: z.enum(['casa', 'apartamento']).nullish(),
+  region: z.string().trim().max(120).nullish(),
+  bedrooms: z.number().int().min(1).max(10).nullish(),
+  maxPrice: z.number().int().min(1).max(999_999_999).nullish(),
+  message: z.string().trim().max(500).nullish(),
+  consent: z.literal(true, { error: 'Para continuar, autorize o contato da imobiliária.' }),
+  campaign: z.string().max(40).nullish(),
+  /** Campo invisível para pessoas: preenchido = robô. */
+  website: z.string().max(200).optional(),
+});
+const MAX_FORMS_PER_DAY = 100;
+
+/**
+ * POST /public/showcases/:organizationId/leads — “Encontre meu imóvel”. O visitante não tem conta nem
+ * escolheu um imóvel, então vira contato externo (o Lead exige os dois), sem responsável: a gestão
+ * distribui. Só funciona se a página publicada tiver o formulário visível.
+ */
+export async function submitShowcaseLead(request: FastifyRequest, reply: FastifyReply): Promise<void> {
+  const { organizationId } = request.params as { organizationId: string };
+  const unavailable = () => reply.status(404).send({ error: 'Este formulário não está mais disponível.' });
+  if (!/^[0-9a-f-]{36}$/i.test(organizationId ?? '')) return unavailable();
+  const showcase = await prisma.organizationShowcase.findUnique({ where: { organizationId }, select: { published: true, organization: { select: { name: true } } } });
+  if (!readShowcaseConfig(showcase?.published)?.sections.some((s) => s.type === 'form' && s.visible)) return unavailable();
+
+  const parsed = leadSchema.safeParse(request.body);
+  if (!parsed.success) return reply.status(400).send({ error: parsed.error.issues[0]?.message ?? 'Confira os dados.', field: parsed.error.issues[0]?.path[0] ?? null });
+  const data = parsed.data;
+  if (data.website) return reply.status(201).send({ ok: true });
+
+  const now = new Date();
+  const ago = (ms: number) => new Date(now.getTime() - ms);
+  const [repeated, today] = await Promise.all([
+    prisma.externalContact.findFirst({ where: { organizationId, phone: data.phone, consentAt: { gte: ago(10 * 60_000) } }, select: { id: true } }),
+    prisma.externalContact.count({ where: { organizationId, consentAt: { gte: ago(86_400_000) } } }),
+  ]);
+  // Clique duplo ou reenvio: a pessoa vê o mesmo sucesso e o CRM não ganha contato repetido.
+  if (repeated) return reply.status(201).send({ ok: true });
+  if (today >= MAX_FORMS_PER_DAY) return reply.status(429).send({ error: 'Muitos pedidos hoje. Fale com a imobiliária pelos contatos da página.' });
+
+  const code = campaignCode(data.campaign);
+  const campaign = code ? await prisma.showcaseCampaign.findUnique({ where: { organizationId_code: { organizationId, code } }, select: { code: true, name: true } }) : null;
+  const interest = [
+    data.modality && { venda: 'Comprar', aluguel: 'Alugar', temporada: 'Temporada' }[data.modality],
+    data.propertyType && { casa: 'casa', apartamento: 'apartamento' }[data.propertyType],
+    data.bedrooms && `${data.bedrooms}+ ${data.bedrooms === 1 ? 'quarto' : 'quartos'}`,
+    data.region,
+    data.maxPrice && `até R$ ${data.maxPrice.toLocaleString('pt-BR')}`,
+  ].filter(Boolean).join(' · ');
+  await prisma.externalContact.create({
+    data: {
+      organizationId, name: data.name, phone: data.phone, email: data.email, channel: 'FORM',
+      interest: interest || 'Procura imóvel (sem preferências informadas)',
+      note: [data.message && `Mensagem do cliente: ${data.message}`, `Origem: formulário da vitrine${campaign ? `, campanha “${campaign.name}”` : ''}.`].filter(Boolean).join('\n'),
+      nextStep: 'Primeiro contato: pedido pela vitrine', nextStepAt: new Date(now.getTime() + 3_600_000),
+      consentAt: now, consentText: consentText(showcase!.organization.name), campaign: campaign?.code ?? null,
+    },
+  });
+  if (campaign) await prisma.showcaseCampaign.update({ where: { organizationId_code: { organizationId, code: campaign.code } }, data: { forms: { increment: 1 } } }).catch(() => {});
+
+  const managers = await prisma.organizationMember.findMany({ where: { organizationId, status: 'ACTIVE', role: { in: [...LEAD_MANAGE_ROLES] } }, select: { userId: true } });
+  for (const { userId } of managers) {
+    void sendNotification({ userId, title: 'Novo contato pela vitrine', message: `${data.name} preencheu “Encontre meu imóvel”. Escolha quem vai atender.`, type: 'INTEREST_FORM' }).catch(() => {});
+  }
+  return reply.status(201).send({ ok: true });
+}
+
 /**
  * POST /public/showcases/:organizationId/events/:event — contador agregado (visualização ou clique
  * no WhatsApp). Uma única instrução, sem IP nem visitante; empresa inexistente não grava nada.
@@ -207,7 +385,14 @@ export async function recordShowcaseEvent(request: FastifyRequest, reply: Fastif
   const { organizationId, event } = request.params as { organizationId: string; event: string };
   const kind = SHOWCASE_EVENTS[event as keyof typeof SHOWCASE_EVENTS];
   if (!kind || !/^[0-9a-f-]{36}$/i.test(organizationId ?? '')) return reply.status(204).send();
+  const campaign = campaignCode((request.query as { campanha?: unknown }).campanha);
   try {
+    if (campaign) {
+      await prisma.showcaseCampaign.updateMany({
+        where: { organizationId, code: campaign },
+        data: kind === 'VIEW' ? { views: { increment: 1 } } : { whatsappClicks: { increment: 1 } },
+      });
+    }
     await prisma.$executeRaw`
       INSERT INTO "ShowcaseDailyStat" ("organizationId", "day", "event", "count")
       SELECT "id", (now() AT TIME ZONE 'America/Sao_Paulo')::date, ${kind}, 1 FROM "Organization" WHERE "id" = ${organizationId}
@@ -238,13 +423,19 @@ async function editorPayload(organizationId: string) {
   const published = readShowcaseConfig(row?.published);
   // Sempre no painel, mesmo oculto na página: a prévia precisa do nome para mostrá-lo de volta.
   const responsible = members.find((m) => m.role === 'OWNER');
-  const [preview, listings] = await Promise.all([
+  const [preview, places, versions, campaigns, listings] = await Promise.all([
     buildShowcaseView(org, draft, { isDefault: false, slug: row?.slugPublished ? row.slug : null, published: !!published }),
+    publicPlaces(organizationId),
+    prisma.showcaseVersion.findMany({ where: { organizationId }, orderBy: { publishedAt: 'desc' }, take: MAX_VERSIONS, select: { id: true, publishedAt: true, publishedById: true } }),
+    prisma.showcaseCampaign.findMany({ where: { organizationId }, orderBy: { createdAt: 'desc' } }),
     prisma.listing.findMany({
-      where: { organizationId, id: { in: draft.featuredListingIds } },
+      where: { organizationId, id: { in: configListingIds(draft).map((item) => item.id) } },
       select: { id: true, name: true, status: true, isDemo: true },
     }),
   ]);
+  const authors = await prisma.user.findMany({ where: { id: { in: versions.flatMap((v) => v.publishedById ?? []) } }, select: { id: true, name: true } });
+  const authorName = new Map(authors.map((a) => [a.id, a.name]));
+  const labels = (values: (string | null)[]) => [...new Map(values.flatMap((v) => (v?.trim() ? [[foldPlace(v), v.trim()] as const] : []))).values()].sort((a, b) => a.localeCompare(b, 'pt-BR'));
   return {
     state: editorState(row),
     draft,
@@ -261,7 +452,12 @@ async function editorPayload(organizationId: string) {
       phone: org.phone, email: org.email, whatsapp: org.whatsapp, businessHours: org.businessHours, coverUrl: org.coverUrl,
       responsible: responsible ? { name: responsible.user.name, avatar: responsible.user.avatar } : null,
     },
+    templates: SHOWCASE_TEMPLATES,
+    versions: versions.map((v, index) => ({ id: v.id, publishedAt: v.publishedAt.toISOString(), author: v.publishedById ? authorName.get(v.publishedById) ?? null : null, current: index === 0 })),
+    campaigns: campaigns.map(({ code, name, views, whatsappClicks, forms }) => ({ code, name, views, whatsappClicks, forms })),
     options: {
+      cities: labels(places.map((p) => p.cidade)),
+      districts: labels(places.map((p) => p.bairro)),
       listings: listings.map((l) => ({
         id: l.id, name: l.name, available: !l.isDemo && l.status === 'APPROVED',
       })),
@@ -295,18 +491,20 @@ export async function saveShowcaseDraft(request: FastifyRequest, reply: FastifyR
   const organizationId = membership.organizationId;
   const body = saveSchema.safeParse(request.body);
   if (!body.success) return reply.status(400).send({ error: 'Dados inválidos.' });
-  const parsed = showcaseConfigSchema.safeParse(body.data.config);
+  const parsed = showcaseConfigSchema.safeParse(upgradeConfig(body.data.config));
   if (!parsed.success) {
     const issue = parsed.error.issues[0];
     return reply.status(400).send({ error: issue?.message && !issue.message.startsWith('Invalid') ? issue.message : 'Confira os campos da vitrine.', field: issue?.path.join('.') ?? null });
   }
   const config = parsed.data;
 
+  const wanted = configListingIds(config);
+  const wantedIds = [...new Set(wanted.map((item) => item.id))];
   const [org, row, ownListings, ownMembers] = await Promise.all([
     prisma.organization.findUniqueOrThrow({ where: { id: organizationId }, select: { coverUrl: true } }),
     prisma.organizationShowcase.findUnique({ where: { organizationId } }),
-    config.featuredListingIds.length
-      ? prisma.listing.findMany({ where: { organizationId, id: { in: config.featuredListingIds } }, select: { id: true } })
+    wantedIds.length
+      ? prisma.listing.findMany({ where: { organizationId, id: { in: wantedIds } }, select: { id: true } })
       : Promise.resolve([]),
     config.teamMemberIds.length
       ? prisma.organizationMember.findMany({
@@ -315,10 +513,9 @@ export async function saveShowcaseDraft(request: FastifyRequest, reply: FastifyR
         })
       : Promise.resolve([]),
   ]);
-  if (ownListings.length !== config.featuredListingIds.length) {
-    return reply.status(400).send({ error: 'Só é possível destacar imóveis da própria imobiliária.', field: 'featuredListingIds' });
-  }
-  if (config.featuredListingIds.length > MAX_FEATURED) return reply.status(400).send({ error: `Escolha até ${MAX_FEATURED} destaques.`, field: 'featuredListingIds' });
+  const ownIds = new Set(ownListings.map((listing) => listing.id));
+  const foreign = wanted.find((item) => !ownIds.has(item.id));
+  if (foreign) return reply.status(400).send({ error: 'Só é possível usar imóveis da própria imobiliária.', field: foreign.field });
   const currentVersion = row?.draftVersion ?? 0;
   if (body.data.baseVersion !== currentVersion) return conflict(reply, currentVersion);
   const knownIds = new Set(ownMembers.map((member) => member.id));
@@ -328,8 +525,10 @@ export async function saveShowcaseDraft(request: FastifyRequest, reply: FastifyR
     return reply.status(400).send({ error: 'Só é possível exibir integrantes ativos da própria equipe.', field: 'teamMemberIds' });
   }
   config.teamMemberIds = config.teamMemberIds.filter((id) => activeIds.has(id));
-  for (const [field, url] of [['appearance.coverUrl', config.appearance.coverUrl], ['appearance.coverMobileUrl', config.appearance.coverMobileUrl]] as const) {
-    if (url && url !== org.coverUrl && !(await ownsStoredCover(url, organizationId))) return reply.status(400).send({ error: 'Use uma imagem enviada pela própria imobiliária.', field });
+  const checked = new Map<string, boolean>([[org.coverUrl ?? '', true]]);
+  for (const { field, url } of configImages(config)) {
+    if (!checked.has(url)) checked.set(url, await ownsStoredCover(url, organizationId));
+    if (!checked.get(url)) return reply.status(400).send({ error: 'Use uma imagem enviada pela própria imobiliária.', field });
   }
 
   let slug: string | null = null;
@@ -387,18 +586,34 @@ export async function publishShowcase(request: FastifyRequest, reply: FastifyRep
   if (row.draftVersion !== body.data.baseVersion) return conflict(reply, row.draftVersion);
   const draft = readShowcaseConfig(row.draft);
   if (!draft) return reply.status(400).send({ error: 'O rascunho salvo está inválido. Salve novamente antes de publicar.' });
-  const updated = await prisma.organizationShowcase.updateMany({
-    where: { organizationId: membership.organizationId, draftVersion: body.data.baseVersion },
-    data: {
-      published: draft,
-      draftVersion: { increment: 1 },
-      publishedVersion: body.data.baseVersion + 1,
-      slugPublished: !!row.slug,
-      publishedAt: new Date(),
-      publishedById: membership.userId,
-    },
+  const contrastIssue = themeIssue(draft.theme);
+  if (contrastIssue) return reply.status(400).send({ error: contrastIssue, field: 'theme.text' });
+  const organizationId = membership.organizationId;
+  const now = new Date();
+  const published = await prisma.$transaction(async (tx) => {
+    const updated = await tx.organizationShowcase.updateMany({
+      where: { organizationId, draftVersion: body.data.baseVersion },
+      data: {
+        published: draft,
+        draftVersion: { increment: 1 },
+        publishedVersion: body.data.baseVersion + 1,
+        slugPublished: !!row.slug,
+        publishedAt: now,
+        publishedById: membership.userId,
+      },
+    });
+    if (updated.count === 0) return false;
+    // Publicada antes de existir histórico: a versão que está saindo do ar também entra nele.
+    const previous = readShowcaseConfig(row.published);
+    if (previous && (await tx.showcaseVersion.count({ where: { organizationId } })) === 0) {
+      await tx.showcaseVersion.create({ data: { organizationId, config: previous, publishedAt: row.publishedAt ?? row.createdAt, publishedById: row.publishedById } });
+    }
+    await tx.showcaseVersion.create({ data: { organizationId, config: draft, publishedAt: now, publishedById: membership.userId } });
+    const old = await tx.showcaseVersion.findMany({ where: { organizationId }, orderBy: { publishedAt: 'desc' }, skip: MAX_VERSIONS, select: { id: true } });
+    if (old.length) await tx.showcaseVersion.deleteMany({ where: { id: { in: old.map((v) => v.id) } } });
+    return true;
   });
-  if (updated.count === 0) {
+  if (!published) {
     const fresh = await prisma.organizationShowcase.findUnique({ where: { organizationId: membership.organizationId }, select: { draftVersion: true } });
     return conflict(reply, fresh?.draftVersion ?? row.draftVersion);
   }
@@ -447,6 +662,80 @@ export async function discardShowcaseDraft(request: FastifyRequest, reply: Fasti
 }
 
 /**
+ * POST /organizations/showcase/preview — monta a página com o que está na tela, sem gravar nada. É a
+ * mesma função da página pública: prévia e publicação não têm como divergir.
+ */
+export async function previewShowcase(request: FastifyRequest, reply: FastifyReply): Promise<void> {
+  const { organizationId } = membershipOf(request);
+  const parsed = showcaseConfigSchema.safeParse((request.body as { config?: unknown } | null)?.config);
+  if (!parsed.success) {
+    const issue = parsed.error.issues[0];
+    return reply.status(400).send({ error: issue && !issue.message.startsWith('Invalid') ? issue.message : 'Confira os campos da vitrine.', field: issue?.path.join('.') ?? null });
+  }
+  const [org, row] = await Promise.all([
+    prisma.organization.findUniqueOrThrow({ where: { id: organizationId }, select: ORG_PUBLIC_SELECT }),
+    prisma.organizationShowcase.findUnique({ where: { organizationId }, select: { slug: true, slugPublished: true } }),
+  ]);
+  return reply.send(await buildShowcaseView(org, parsed.data, { isDefault: false, slug: row?.slugPublished ? row.slug : null, published: !!row?.slugPublished }));
+}
+
+/**
+ * POST /organizations/showcase/restore — uma versão publicada volta como RASCUNHO; a página só muda ao
+ * publicar. Imóveis e integrantes que não existem mais saem da configuração restaurada.
+ */
+export async function restoreShowcaseVersion(request: FastifyRequest, reply: FastifyReply): Promise<void> {
+  const membership = membershipOf(request);
+  const { organizationId } = membership;
+  const body = versionSchema.extend({ versionId: z.string().uuid() }).safeParse(request.body);
+  if (!body.success) return reply.status(400).send({ error: 'Dados inválidos.' });
+  const version = await prisma.showcaseVersion.findFirst({ where: { id: body.data.versionId, organizationId } });
+  const config = readShowcaseConfig(version?.config);
+  if (!config) return reply.status(404).send({ error: 'Versão não encontrada.' });
+  const [listings, members] = await Promise.all([
+    prisma.listing.findMany({ where: { organizationId, id: { in: configListingIds(config).map((item) => item.id) } }, select: { id: true } }),
+    activeMembers(organizationId),
+  ]);
+  const listingIds = new Set(listings.map((l) => l.id));
+  const memberIds = new Set(members.map((m) => m.id));
+  config.featuredListingIds = config.featuredListingIds.filter((listingId) => listingIds.has(listingId));
+  config.teamMemberIds = config.teamMemberIds.filter((memberId) => memberIds.has(memberId));
+  for (const section of config.sections) if (section.type === 'collection') section.data.listingIds = section.data.listingIds.filter((listingId) => listingIds.has(listingId));
+  const updated = await prisma.organizationShowcase.updateMany({
+    where: { organizationId, draftVersion: body.data.baseVersion },
+    data: { draft: config, draftVersion: { increment: 1 }, draftUpdatedAt: new Date(), draftUpdatedById: membership.userId },
+  });
+  if (updated.count === 0) {
+    const fresh = await prisma.organizationShowcase.findUnique({ where: { organizationId }, select: { draftVersion: true } });
+    return conflict(reply, fresh?.draftVersion ?? body.data.baseVersion);
+  }
+  return reply.send(await editorPayload(organizationId));
+}
+
+/** POST /organizations/showcase/campaigns — cria um link rastreável. O código sai do nome. */
+export async function createShowcaseCampaign(request: FastifyRequest, reply: FastifyReply): Promise<void> {
+  const { organizationId } = membershipOf(request);
+  const parsed = z.object({ name: z.string().trim().min(2, 'Dê um nome à campanha.').max(60).refine((v) => !/[<>]/.test(v), 'Use apenas texto.') }).strict().safeParse(request.body);
+  if (!parsed.success) return reply.status(400).send({ error: parsed.error.issues[0]?.message ?? 'Dados inválidos.' });
+  const code = normalizeSlug(parsed.data.name);
+  if (!code) return reply.status(400).send({ error: 'Use letras ou números no nome.' });
+  if ((await prisma.showcaseCampaign.count({ where: { organizationId } })) >= MAX_CAMPAIGNS) return reply.status(400).send({ error: `Use até ${MAX_CAMPAIGNS} campanhas. Remova uma antiga para criar outra.` });
+  try {
+    const { name, views, whatsappClicks, forms } = await prisma.showcaseCampaign.create({ data: { organizationId, code, name: parsed.data.name } });
+    return reply.status(201).send({ code, name, views, whatsappClicks, forms });
+  } catch (error) {
+    if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') return reply.status(409).send({ error: 'Já existe uma campanha com esse nome.' });
+    throw error;
+  }
+}
+
+/** DELETE /organizations/showcase/campaigns/:code — o link continua abrindo a vitrine, só deixa de contar. */
+export async function deleteShowcaseCampaign(request: FastifyRequest, reply: FastifyReply): Promise<void> {
+  const { organizationId } = membershipOf(request);
+  await prisma.showcaseCampaign.deleteMany({ where: { organizationId, code: String((request.params as { code: string }).code).slice(0, 40) } });
+  return reply.status(204).send();
+}
+
+/**
  * GET /organizations/showcase/stats?dias=30 — indicadores da vitrine (contadores agregados) e, à
  * parte, números de TODA a empresa vindos das fontes existentes (fichas e leads do chat). Nenhuma
  * taxa de conversão: clique no WhatsApp não comprova conversa nem lead.
@@ -463,13 +752,14 @@ export async function getShowcaseStats(request: FastifyRequest, reply: FastifyRe
   const since = new Date(start.getTime() + 3 * 3_600_000);
   const now = new Date();
 
-  const [rows, firstStat, generated, received, pending, chatLeads] = await Promise.all([
+  const [rows, firstStat, generated, received, pending, chatLeads, forms] = await Promise.all([
     prisma.showcaseDailyStat.findMany({ where: { organizationId, day: { gte: start } }, select: { day: true, event: true, count: true } }),
     prisma.showcaseDailyStat.findFirst({ where: { organizationId }, orderBy: { day: 'asc' }, select: { day: true } }),
     prisma.interestForm.count({ where: { organizationId, createdAt: { gte: since } } }),
     prisma.interestForm.count({ where: { organizationId, submittedAt: { gte: since } } }),
     prisma.interestForm.count({ where: { organizationId, status: 'PENDING', expiresAt: { gt: now } } }),
     prisma.lead.count({ where: { organizationId, source: 'CHAT', createdAt: { gte: since } } }),
+    prisma.externalContact.count({ where: { organizationId, consentAt: { gte: since } } }),
   ]);
 
   const series: { day: string; views: number; whatsappClicks: number }[] = [];
@@ -491,6 +781,7 @@ export async function getShowcaseStats(request: FastifyRequest, reply: FastifyRe
       measuredSince,
       views: measuredSince ? series.reduce((sum, s) => sum + s.views, 0) : null,
       whatsappClicks: measuredSince ? series.reduce((sum, s) => sum + s.whatsappClicks, 0) : null,
+      forms,
       series,
     },
     company: {

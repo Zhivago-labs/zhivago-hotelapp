@@ -436,6 +436,8 @@ model Organization {
   chatBlocksMade     ChatBlock[] @relation("ChatBlockerOrganization")
   chatBlocksReceived ChatBlock[] @relation("ChatBlockedOrganization")
   showcase           OrganizationShowcase?
+  showcaseVersions   ShowcaseVersion[]
+  showcaseCampaigns  ShowcaseCampaign[]
   showcaseStats      ShowcaseDailyStat[]
 
   createdAt DateTime @default(now())
@@ -476,6 +478,31 @@ model OrganizationShowcase {
 // Contadores agregados da vitrine por empresa, dia (America/Sao_Paulo) e evento. Sem IP, sem
 // visitante, sem dado pessoal: só "quantas vezes". VIEW = página aberta (não é visitante único);
 // WHATSAPP_CLICK = clique no botão (não confirma mensagem, conversa nem lead).
+model ShowcaseVersion {
+  id             String       @id @default(uuid())
+  organizationId String
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  config         Json
+  publishedAt    DateTime     @default(now())
+  publishedById  String? // userId
+
+  @@index([organizationId, publishedAt])
+}
+
+/// Link rastreável da vitrine (/i/{slug}?campanha={code}). Só totais, sem dado de quem visitou.
+model ShowcaseCampaign {
+  organizationId String
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  code           String
+  name           String
+  views          Int          @default(0)
+  whatsappClicks Int          @default(0)
+  forms          Int          @default(0)
+  createdAt      DateTime     @default(now())
+
+  @@id([organizationId, code])
+}
+
 model ShowcaseDailyStat {
   organizationId String
   organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
@@ -782,6 +809,12 @@ model ExternalContact {
   channel  String  // PHONE | WHATSAPP | WALK_IN | REFERRAL | FORM | OTHER
   interest String? // o que procura, em texto livre (ex.: "2 quartos no Centro até 400 mil")
   note     String?
+
+  // Enviado pelo próprio visitante no formulário da vitrine: quando autorizou o contato, com que texto
+  // e por qual link de campanha chegou.
+  consentAt   DateTime?
+  consentText String?
+  campaign    String?
 
   // Imóvel identificado depois (opcional).
   listingId String?
