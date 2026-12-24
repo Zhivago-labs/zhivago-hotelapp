@@ -27,3 +27,8 @@ export function isWriteConflict(error: unknown): boolean {
   }
   return false;
 }
+
+/** Violação de índice único: outra requisição gravou o mesmo registro primeiro. */
+export function isUniqueViolation(error: unknown): boolean {
+  return error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002';
+}

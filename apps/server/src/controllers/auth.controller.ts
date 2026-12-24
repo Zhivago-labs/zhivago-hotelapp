@@ -6,6 +6,7 @@ import { z } from 'zod';
 import sharp from 'sharp';
 import { prisma } from '../lib/prisma.js';
 import { validationIssues } from '../lib/validation.js';
+import { INVALID_DOCUMENT_MESSAGE, isValidTaxDocument, normalizeTaxDocument } from '../lib/tax-document.js';
 import { saveUpload } from '../lib/storage.js';
 import { isFirebaseEnabled, verifyFirebaseIdToken } from '../lib/firebase.js';
 
@@ -28,6 +29,10 @@ export async function register(
     })
     .refine((data) => data.accountType !== 'AGENCY' || !!data.document, {
       message: 'Informe o CNPJ (ou CPF) da imobiliária.',
+      path: ['document'],
+    })
+    .refine((data) => data.accountType !== 'AGENCY' || !data.document || isValidTaxDocument(data.document), {
+      message: INVALID_DOCUMENT_MESSAGE,
       path: ['document'],
     });
 
@@ -53,7 +58,7 @@ export async function register(
       passwordHash,
       phone: phone ?? null,
       accountType,
-      document: isAgency ? document ?? null : null,
+      document: isAgency && document ? normalizeTaxDocument(document) : null,
       creci: isAgency ? creci ?? null : null,
       companyName: isAgency ? companyName ?? null : null,
       verified: false,
@@ -247,6 +252,10 @@ export async function completeOnboarding(
     .refine((data) => data.accountType !== 'AGENCY' || !!data.document, {
       message: 'Informe o CNPJ (ou CPF) da imobiliária.',
       path: ['document'],
+    })
+    .refine((data) => data.accountType !== 'AGENCY' || !data.document || isValidTaxDocument(data.document), {
+      message: INVALID_DOCUMENT_MESSAGE,
+      path: ['document'],
     });
 
   const parsed = schema.safeParse(request.body);
@@ -270,7 +279,7 @@ export async function completeOnboarding(
     where: { id },
     data: {
       accountType,
-      document: isAgency ? document || null : null,
+      document: isAgency && document ? normalizeTaxDocument(document) : null,
       creci: isAgency ? creci || null : null,
       companyName: isAgency ? companyName || null : null,
       onboardingCompleted: true,

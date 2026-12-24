@@ -3,6 +3,8 @@ import { z } from 'zod';
 import { prisma } from '../lib/prisma.js';
 import { listingStates } from '../lib/listing-states.js';
 import { validationIssues } from '../lib/validation.js';
+import { isUniqueViolation } from '../lib/db-errors.js';
+import { INVALID_DOCUMENT_MESSAGE, isValidTaxDocument, normalizeTaxDocument } from '../lib/tax-document.js';
 import { generateInviteToken, inviteExpiresAt, getMembership, getActiveMembership, joinOrganizationTx, logOrgAudit, type OrgRole } from '../lib/organizations.js';
 import { sendNotification } from '../services/notification.service.js';
 import { departMemberTx } from '../lib/member-departure.js';
@@ -45,7 +47,7 @@ export async function createOrganization(
 
   const schema = z.object({
     name: z.string().trim().min(1, 'Nome da organização é obrigatório'),
-    document: z.string().trim().min(1, 'CNPJ é obrigatório'),
+    document: z.string().trim().min(1, 'CNPJ é obrigatório').refine(isValidTaxDocument, INVALID_DOCUMENT_MESSAGE).transform(normalizeTaxDocument),
   });
 
   const parsed = schema.safeParse(request.body);
@@ -67,14 +69,9 @@ export async function createOrganization(
 
 // ─── MINHA ORGANIZAÇÃO (requer auth) ─────────────────────────────────────────
 
-export async function getMyOrganization(
-  request: FastifyRequest,
-  reply: FastifyReply
-): Promise<void> {
-  const { id: userId } = request.user as { id: string };
-
-  // Só o vínculo ativo abre a área da imobiliária; os anteriores ficam só como histórico.
-  const membership = await prisma.organizationMember.findFirst({
+/** Só o vínculo ativo abre a área da imobiliária; os anteriores ficam só como histórico. */
+function findActiveWorkspace(userId: string) {
+  return prisma.organizationMember.findFirst({
     where: { userId, status: 'ACTIVE' },
     include: {
       organization: {
@@ -88,45 +85,56 @@ export async function getMyOrganization(
       },
     },
   });
+}
 
-  // Um membro que saiu (INACTIVE, ver `departMemberTx`) mantém a linha por integridade do
-  // histórico de CRM, mas não enxerga mais a organização por aqui — mesmo tratamento de "não
-  // pertence a nenhuma" que alguém que nunca entrou recebe (e não ganha organização automática).
-  if (!membership && (await getMembership(userId))) {
-    return reply.status(404).send({ error: 'Você não pertence a nenhuma organização.' });
+/**
+ * Contas AGENCY que já preencheram CNPJ no cadastro (Fase A "de verdade") ganham a organização com
+ * esses dados no primeiro acesso. Checar `document` (não só `accountType`) evita criar uma
+ * organização fantasma para alguém que só virou AGENCY por ter aceitado um convite (ver
+ * `acceptInvite`) e depois foi removido da equipe — essa pessoa nunca preencheu CNPJ/nome de empresa
+ * próprios, então não deve "herdar" uma organização ao revisitar esta rota.
+ *
+ * O primeiro acesso do site faz esta consulta mais de uma vez ao mesmo tempo (layout e página). O
+ * índice único de vínculo ativo deixa só uma criação passar; a outra é desfeita por inteiro e quem
+ * perdeu a corrida lê o vínculo já criado, em vez de responder erro ou "não pertence".
+ */
+async function createWorkspaceFromSignup(userId: string): Promise<void> {
+  const user = await prisma.user.findUnique({ where: { id: userId } });
+  if (!user || user.accountType !== 'AGENCY' || !user.document) return;
+  try {
+    await prisma.organization.create({
+      data: {
+        name: user.companyName || 'Imobiliária',
+        logo: user.logoUrl,
+        coverUrl: user.coverUrl,
+        description: user.publicDescription,
+        publicLocation: user.publicLocation,
+        phone: user.publicPhone,
+        email: user.publicEmail,
+        document: user.document,
+        members: { create: { userId, role: 'OWNER' } },
+      },
+    });
+  } catch (error) {
+    if (!isUniqueViolation(error)) throw error;
   }
+}
 
+export async function getMyOrganization(
+  request: FastifyRequest,
+  reply: FastifyReply
+): Promise<void> {
+  const { id: userId } = request.user as { id: string };
+
+  let membership = await findActiveWorkspace(userId);
   if (!membership) {
-    // Para contas AGENCY que já preencheram CNPJ no cadastro (Fase A "de verdade"), auto-inicializa
-    // a organização com esses dados. Checar `document` (não só `accountType`) evita criar uma
-    // organização fantasma para alguém que só virou AGENCY por ter aceitado um convite (ver
-    // `acceptInvite`) e depois foi removido da equipe — essa pessoa nunca preencheu CNPJ/nome de
-    // empresa próprios, então não deve "herdar" uma organização ao revisitar esta rota.
-    const user = await prisma.user.findUnique({ where: { id: userId } });
-    if (user && user.accountType === 'AGENCY' && user.document) {
-      const organization = await prisma.organization.create({
-        data: {
-          name: user.companyName || "Imobiliária",
-          logo: user.logoUrl,
-          coverUrl: user.coverUrl,
-          description: user.publicDescription,
-          publicLocation: user.publicLocation,
-          phone: user.publicPhone,
-          email: user.publicEmail,
-          document: user.document || '00000000000000',
-          members: {
-            create: { userId, role: 'OWNER' },
-          },
-        },
-        include: {
-          members: {
-            include: { user: { select: { id: true, name: true, email: true, avatar: true } } },
-          },
-        },
-      });
-      return reply.send({ role: 'OWNER', organization });
-    }
-
+    // Um membro que saiu (INACTIVE, ver `departMemberTx`) mantém a linha por integridade do
+    // histórico de CRM, mas não enxerga mais a organização por aqui — mesmo tratamento de "não
+    // pertence a nenhuma" que alguém que nunca entrou recebe (e não ganha organização automática).
+    if (!(await getMembership(userId))) await createWorkspaceFromSignup(userId);
+    membership = await findActiveWorkspace(userId);
+  }
+  if (!membership) {
     return reply.status(404).send({ error: 'Você não pertence a nenhuma organização.' });
   }
 

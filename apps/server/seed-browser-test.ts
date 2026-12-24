@@ -40,11 +40,11 @@ async function createOrgListing(token: string, name: string) {
 }
 
 async function main() {
-  const owner = await register({ name: 'Browser Owner', email: `browser-owner-${suffix}@test.com`, document: `${suffix}0001` });
+  const owner = await register({ name: 'Browser Owner', email: `browser-owner-${suffix}@test.com`, document: '11222333000181' });
   const orgRes = await fetch(`${API}/organizations`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${owner.token}` },
-    body: JSON.stringify({ name: `Browser Imobiliária ${suffix}`, document: `${suffix}0002` }),
+    body: JSON.stringify({ name: `Browser Imobiliária ${suffix}`, document: '11222333000181' }),
   });
   const org = await orgRes.json();
 

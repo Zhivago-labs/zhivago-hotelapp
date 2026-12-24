@@ -74,9 +74,11 @@ export async function getWorkspace(request: FastifyRequest, reply: FastifyReply)
     }),
   ]);
   const pendingWhere = { ...scope, ...OPEN, OR: [{ status: 'NEW' }, { assignments: { none: { unassignedAt: null } } }] };
-  const [pending, pendingCount, cohort] = await Promise.all([
+  const [pending, pendingCount, anyLead, cohort] = await Promise.all([
     prisma.lead.findMany({ where: pendingWhere, select: { id: true, status: true, user: { select: { name: true } }, listing: { select: { name: true } } }, orderBy: { createdAt: 'asc' }, take: 8 }),
     prisma.lead.count({ where: pendingWhere }),
+    // Distingue "já respondi todos" de "nunca chegou nenhum" no texto do painel vazio.
+    prisma.lead.findFirst({ where: scope, select: { id: true } }),
     // Intenção × atendimento: clique sozinho no WhatsApp não conta como oportunidade.
     loadAttendanceMetrics(scope, since),
   ]);
@@ -89,7 +91,7 @@ export async function getWorkspace(request: FastifyRequest, reply: FastifyReply)
     // newLeads = oportunidades reais (sem os cliques que não viraram conversa/contato/proposta).
     newLeads: attendance.opportunities, uniqueContacts: new Set(cohort.opportunities.map((lead) => lead.userId)).size,
     pendingCount, contactedRate: attendance.opportunities ? attendance.responded / attendance.opportunities : null,
-    attendance,
+    attendance, hasLeads: !!anyLead,
     published, topListings, topContactListings,
     pending, visits, trend, upcomingBookings, hasSeason: seasonCount > 0,
     blocks: {
