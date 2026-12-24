@@ -24,7 +24,7 @@ import { Server as SocketIOServer } from 'socket.io';
 import { setupSocket } from './socket.js';
 import { startOutboxProcessor } from './lib/outbox.js';
 import { JWT_SECRET, ALLOWED_ORIGINS } from './lib/env.js';
-import { rateLimitKey } from './lib/rate-limit-key.js';
+import { rateLimitKey, rateLimitMax } from './lib/rate-limit-key.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -50,7 +50,7 @@ await app.register(jwt, {
 });
 
 await app.register(rateLimit, {
-  max: 100,
+  max: (_req, key) => rateLimitMax(String(key)),
   timeWindow: '1 minute',
   // Fotos não contam no limite: uma página com vários anúncios + galeria passava fácil de 100
   // requisições/min por IP e o navegador recebia 429 no lugar da imagem.

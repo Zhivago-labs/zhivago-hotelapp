@@ -18,3 +18,10 @@ export function rateLimitKey(req: FastifyRequest, verify: (token: string) => unk
   }
   return `ip:${req.ip}`;
 }
+
+/**
+ * Requisições por minuto. Cada página do site logado faz por volta de dez chamadas em nome do usuário
+ * (sessão, vínculo, dados, conversas, avisos): com 100, quem abria umas dez páginas seguidas era
+ * barrado. Sem login continua 100 por IP; rotas sensíveis têm limites próprios, mais baixos.
+ */
+export const rateLimitMax = (key: string): number => (key.startsWith('user:') ? 300 : 100);

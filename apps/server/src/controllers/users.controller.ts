@@ -6,6 +6,7 @@ import sharp from 'sharp';
 import { ownsStoredCover, saveUpload } from '../lib/storage.js';
 import { effectiveBookingPrice, bookingPhase } from '../lib/bookings.js';
 import { occupancyOf } from '../lib/occupancy.js';
+import { computeCommercialMetrics } from '../lib/commercial-metrics.js';
 import { myListingsWhere } from './listings.controller.js';
 import { catalogListing } from '../lib/catalog-listing.js';
 import { getMembership } from '../lib/organizations.js';
@@ -159,20 +160,6 @@ export async function getUserProfile(
   }
 }
 
-function getMonthsInRange(startDate: Date, endDate: Date): string[] {
-  const months: string[] = [];
-  const curr = new Date(startDate.getFullYear(), startDate.getMonth(), 1);
-  const last = new Date(endDate.getFullYear(), endDate.getMonth(), 1);
-
-  while (curr <= last) {
-    const year = curr.getFullYear();
-    const month = String(curr.getMonth() + 1).padStart(2, '0');
-    months.push(`${year}-${month}`);
-    curr.setMonth(curr.getMonth() + 1);
-  }
-  return months;
-}
-
 export async function getMyStats(
   request: FastifyRequest,
   reply: FastifyReply
@@ -181,9 +168,6 @@ export async function getMyStats(
 
   const now = new Date();
   const sixMonthsAgo = new Date(now.getFullYear(), now.getMonth() - 5, 1);
-  const sixMonthsAgoYear = sixMonthsAgo.getFullYear();
-  const sixMonthsAgoMonth = String(sixMonthsAgo.getMonth() + 1).padStart(2, '0');
-  const sixMonthsAgoStr = `${sixMonthsAgoYear}-${sixMonthsAgoMonth}`;
   const currentYearMonth = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
 
   // Mesmo escopo de "Meus Imóveis" — antes era só `ownerId`, que é sempre null em imóvel de
@@ -207,31 +191,32 @@ export async function getMyStats(
     });
   }
 
-  const [recentBookings, reviews, recentOffers] = await Promise.all([
+  const [recentBookings, reviews, negotiations] = await Promise.all([
     prisma.booking.findMany({
       where: {
         listingId: { in: listingIds },
-        status: { notIn: ['CANCELLED', 'REJECTED'] },
+        // Pedido sem resposta não é faturamento: só reserva confirmada entra.
+        status: 'CONFIRMED',
         OR: [
-          { createdAt: { gte: sixMonthsAgo } },
-          { endDate: { gte: sixMonthsAgo } }
+          { confirmedAt: { gte: sixMonthsAgo } },
+          { confirmedAt: null, createdAt: { gte: sixMonthsAgo } },
+          { endDate: { gte: sixMonthsAgo } } // estadias recentes, para a ocupação
         ]
-      },
-      include: { listing: { select: { price: true } } }
+      }
     }),
     prisma.review.findMany({
       where: { listingId: { in: listingIds } }
     }),
-    // Só propostas de VENDA contam como faturamento de venda: desde a negociação no chat, também
+    // Só acordos de VENDA vigentes contam como faturamento de venda (o desfeito sai): no chat também
     // existem propostas aceitas de diária (o valor já está na reserva, via discountedPrice) e de
     // aluguel mensal (valor acordado, não receita realizada).
-    prisma.offer.findMany({
+    prisma.negotiation.findMany({
       where: {
         listingId: { in: listingIds },
-        createdAt: { gte: sixMonthsAgo },
-        status: 'ACCEPTED',
-        negotiation: { operationType: 'SALE' }
-      }
+        operationType: 'SALE',
+        status: { in: ['AGREED', 'DEAL_CLOSED'] }
+      },
+      select: { operationType: true, status: true, agreedValue: true, agreedAt: true, dealClosedAt: true, updatedAt: true }
     })
   ]);
 
@@ -244,8 +229,6 @@ export async function getMyStats(
 
   const revenueByMonth: Record<string, number> = {};
   const bookingsByMonth: Record<string, number> = {};
-  let rentalRevenue = 0;
-  let salesRevenue = 0;
 
   // Preenche por padrão os últimos 6 meses com valor 0
   const tempDate = new Date(sixMonthsAgo);
@@ -259,29 +242,20 @@ export async function getMyStats(
     tempDate.setMonth(tempDate.getMonth() + 1);
   }
 
-  recentBookings.forEach(b => {
-    const months = (b.startDate && b.endDate && new Date(b.startDate) <= new Date(b.endDate))
-      ? getMonthsInRange(new Date(b.startDate), new Date(b.endDate))
-      : [new Date(b.createdAt).toISOString().slice(0, 7)];
-
-    const price = effectiveBookingPrice(b, b.listing.price);
-    months.forEach(m => {
-      if (m >= sixMonthsAgoStr && m <= currentYearMonth) {
-        revenueByMonth[m] = (revenueByMonth[m] || 0) + price;
-        bookingsByMonth[m] = (bookingsByMonth[m] || 0) + 1;
-        rentalRevenue += price;
-      }
-    });
-  });
-
-  recentOffers.forEach(o => {
-    const month = new Date(o.createdAt).toISOString().slice(0, 7);
-    if (month >= sixMonthsAgoStr && month <= currentYearMonth) {
-      revenueByMonth[month] = (revenueByMonth[month] || 0) + o.value;
-      bookingsByMonth[month] = (bookingsByMonth[month] || 0) + 1;
-      salesRevenue += o.value;
-    }
-  });
+  // Mesma regra do financeiro da administração: cada reserva ou venda conta uma vez, pelo total, no
+  // mês em que foi confirmada (ou acordada) — não em cada mês que a estadia atravessa.
+  const metrics = computeCommercialMetrics(recentBookings, negotiations, sixMonthsAgo, now);
+  const rentalRevenue = metrics.totals.dailyRentCents / 100;
+  const salesRevenue = metrics.totals.saleAgreedCents / 100;
+  for (const [month, bucket] of Object.entries(metrics.monthly)) {
+    revenueByMonth[month] = (bucket.dailyRentCents + bucket.saleAgreedCents) / 100;
+  }
+  for (const b of recentBookings) {
+    const date = b.confirmedAt ?? b.createdAt;
+    if (date < sixMonthsAgo || date > now) continue;
+    const month = date.toISOString().slice(0, 7);
+    bookingsByMonth[month] = (bookingsByMonth[month] ?? 0) + 1;
+  }
 
   const ratingsByProperty: Record<string, { total: number, count: number, name: string }> = {};
   reviews.forEach(r => {
@@ -311,7 +285,7 @@ export async function getMyStats(
     // Só imóveis de temporada no ar e reservas confirmadas; `null` quando não há o que medir.
     occupancy: occupancyOf(
       listings.filter(l => l.operationType === 'DAILY_RENT' && l.status === 'APPROVED'),
-      recentBookings.filter(b => b.status === 'CONFIRMED'),
+      recentBookings,
       now
     )
   });
