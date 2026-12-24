@@ -5,6 +5,7 @@ import { z } from 'zod';
 import sharp from 'sharp';
 import { ownsStoredCover, saveUpload } from '../lib/storage.js';
 import { effectiveBookingPrice, bookingPhase } from '../lib/bookings.js';
+import { occupancyOf } from '../lib/occupancy.js';
 import { myListingsWhere } from './listings.controller.js';
 import { catalogListing } from '../lib/catalog-listing.js';
 import { getMembership } from '../lib/organizations.js';
@@ -189,7 +190,7 @@ export async function getMyStats(
   // organização, então o painel de uma imobiliária ficava inteiro zerado.
   const listings = await prisma.listing.findMany({
     where: await myListingsWhere(userId),
-    select: { id: true, name: true, status: true, price: true }
+    select: { id: true, name: true, status: true, price: true, operationType: true, createdAt: true }
   });
 
   const listingIds = listings.map(l => l.id);
@@ -201,7 +202,8 @@ export async function getMyStats(
       revenueByMonth: {},
       propertyRatings: [],
       rentalRevenue: 0,
-      salesRevenue: 0
+      salesRevenue: 0,
+      occupancy: null
     });
   }
 
@@ -305,7 +307,13 @@ export async function getMyStats(
     revenueByMonth,
     propertyRatings,
     rentalRevenue,
-    salesRevenue
+    salesRevenue,
+    // Só imóveis de temporada no ar e reservas confirmadas; `null` quando não há o que medir.
+    occupancy: occupancyOf(
+      listings.filter(l => l.operationType === 'DAILY_RENT' && l.status === 'APPROVED'),
+      recentBookings.filter(b => b.status === 'CONFIRMED'),
+      now
+    )
   });
 }
 

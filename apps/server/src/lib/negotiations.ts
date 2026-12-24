@@ -196,6 +196,29 @@ async function resolveCustomerId(conversation: {
   return null;
 }
 
+/**
+ * Diária só se negocia sobre uma reserva PENDING já solicitada pelo cliente (mesma regra de
+ * `proposeRound`). True quando falta esse pedido — o chat orienta em vez de abrir a proposta.
+ */
+export async function negotiationNeedsBooking(conversation: {
+  id: string;
+  leadId: string | null;
+  participants: { id: string }[];
+  property: { id: string; ownerId: string | null; operationType: string };
+}): Promise<boolean> {
+  if (conversation.property.operationType !== 'DAILY_RENT') return false;
+  const customerId = await resolveCustomerId(conversation);
+  if (!customerId) return true;
+  const [open, booking] = await Promise.all([
+    prisma.negotiation.findFirst({ where: { conversationId: conversation.id, status: 'OPEN' }, select: { id: true } }),
+    prisma.booking.findFirst({
+      where: { listingId: conversation.property.id, userId: customerId, status: 'PENDING' },
+      select: { id: true },
+    }),
+  ]);
+  return !open && !booking;
+}
+
 export const ADMIN_CANNOT_BUY_MESSAGE = 'Administradores não podem alugar nem comprar imóveis.';
 
 /** Admin da plataforma modera — não aluga nem compra (lado cliente da negociação). */

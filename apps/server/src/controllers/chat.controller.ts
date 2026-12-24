@@ -11,6 +11,7 @@ import { findOrCreateCustomerConversation } from '../lib/conversations.js';
 import { CHAT_BLOCKED_MESSAGE, canRemoveChatBlock, chatBlocksBetween, isChatBlocked } from '../lib/chat-blocks.js';
 import { adminMayAccessConversation, logModerationAccess, REPORT_REASONS, REPORT_REASON_LABELS, emitToAdmins, moderatedConversationWhere, notifyAdmins, syncReportedFlag } from '../lib/chat-reports.js';
 import { getMembership } from '../lib/organizations.js';
+import { negotiationNeedsBooking } from '../lib/negotiations.js';
 
 const LEAD_STATUSES_WITHOUT_NEGOTIATE_COMMAND = new Set(['NEGOTIATION', 'WON', 'LOST']);
 const COMMAND_BY_TRIGGER = Object.fromEntries(CHAT_COMMANDS.map((c) => [c.trigger, c]));
@@ -23,7 +24,7 @@ const COMMAND_BY_TRIGGER = Object.fromEntries(CHAT_COMMANDS.map((c) => [c.trigge
  * - venda (só venda): sem rodada pendente, o anunciante oferece o imóvel; o comprador ganha
  *   `comprar` (pelo valor anunciado) — os dois mesmo quando o anúncio não aceita negociação;
  * - proposta: anúncio aceita negociação e não há rodada pendente (na venda, só pro comprador —
- *   o anunciante usa `venda`);
+ *   o anunciante usa `venda`; na diária, só depois que o cliente solicita as datas);
  * - contraproposta: há rodada pendente vinda do OUTRO lado e o anúncio aceita negociação (ou o
  *   viewer é o anunciante);
  * - retirar: há rodada pendente vinda do lado do viewer;
@@ -35,7 +36,8 @@ async function computeAvailableCommands(
   isParticipant: boolean,
   conversation: { id: string; leadId: string | null; isClosed: boolean },
   property: { acceptsNegotiation: boolean; status: string; operationType: string },
-  isAdmin = false
+  isAdmin = false,
+  needsBooking = false
 ): Promise<(typeof CHAT_COMMANDS)[number][]> {
   if (!isParticipant || conversation.isClosed) return [];
 
@@ -62,7 +64,7 @@ async function computeAvailableCommands(
     const pending = await findPendingRound(conversation.id, viewerId);
     if (!pending) {
       if (isSale) commands.push(COMMAND_BY_TRIGGER[canManage ? '/venda' : '/comprar']!);
-      if (property.acceptsNegotiation && !(isSale && canManage)) commands.push(COMMAND_BY_TRIGGER['/proposta']!);
+      if (property.acceptsNegotiation && !(isSale && canManage) && !needsBooking) commands.push(COMMAND_BY_TRIGGER['/proposta']!);
     } else if (pending.from === 'theirs') {
       if (property.acceptsNegotiation || canManage) commands.push(COMMAND_BY_TRIGGER['/contraproposta']!);
     } else {
@@ -358,13 +360,15 @@ export async function getConversation(request: FastifyRequest, reply: FastifyRep
     // Comandos de "/" que fazem sentido oferecer agora (ver computeAvailableCommands) — o menu de
     // autocomplete do front usa isso pra saber o que listar, sem duplicar a regra de quando cada
     // comando se aplica.
+    const needsBooking = await negotiationNeedsBooking(conversation);
     const availableCommands = await computeAvailableCommands(
       userId,
       canManage,
       conversation.participants.some((p) => p.id === userId),
       conversation,
       conversation.property,
-      isAdmin
+      isAdmin,
+      needsBooking
     );
 
     // Encerrar é exclusivo de imóvel de imobiliária (ou da administração); reabrir segue as regras
@@ -400,6 +404,7 @@ export async function getConversation(request: FastifyRequest, reply: FastifyRep
       canBlock: isParticipant && !isAdmin && !isBlocked,
       block: { active: isBlocked, removableId: removableBlockId },
       availableCommands,
+      negotiationNeedsBooking: needsBooking,
       property: {
         id: conversation.property.id,
         name: conversation.property.name,
