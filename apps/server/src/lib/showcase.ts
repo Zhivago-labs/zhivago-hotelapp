@@ -5,7 +5,7 @@ import { z } from 'zod';
  *
  * O que segue o ciclo rascunho → publicação (fica em OrganizationShowcase.draft/published):
  *   título, subtítulo, cor de destaque, texto e ação do botão principal, capa (e capa de celular),
- *   ponto focal, texto sobre a capa, ordem/visibilidade dos blocos, imóveis em destaque, membros
+ *   ponto focal, texto sobre a capa, nome do responsável no topo, ordem/visibilidade dos blocos, imóveis em destaque, membros
  *   exibidos na equipe e áreas de atuação.
  * O que continua AO VIVO (Configurações › Imobiliária e o próprio sistema), sem esperar publicação:
  *   nome, logo, descrição, cidade, telefone, e-mail, WhatsApp, horário, estoque/disponibilidade dos
@@ -51,6 +51,8 @@ export const showcaseConfigSchema = z
         coverFocusY: percent,
         /** false = a imagem já traz o texto: nada é escrito por cima dela. */
         coverText: z.boolean(),
+        /** Nome do responsável no topo da página. Vitrines gravadas antes desta opção seguem mostrando. */
+        showResponsible: z.boolean().default(true),
       })
       .strict(),
     sections: z
@@ -84,6 +86,7 @@ export function defaultShowcaseConfig(input: { coverUrl?: string | null; activeM
       coverFocusX: 50,
       coverFocusY: 50,
       coverText: true,
+      showResponsible: true,
     },
     sections: SECTION_TYPES.map((type) => ({ type, visible: true })),
     featuredListingIds: [],

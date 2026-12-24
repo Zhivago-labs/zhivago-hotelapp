@@ -16,8 +16,10 @@ antes de corrigir, com site em modo produção, banco local e Edge automatizado.
 
 Teste novo: `tests/agency-signup.db.ts` (em `npm run test:db`) e `lib/tax-document.test.ts`.
 
-## Em aberto (decisão de produto)
+## Decisões do usuário (24/12/2026)
 
-- Exigir confirmação de e-mail antes de liberar o CRM ou a publicação.
-- Permitir ocultar o nome do responsável no cabeçalho da vitrine.
-- Limpar os registros de QA que estão em produção.
+- **Responsável na vitrine:** feito. Minha vitrine › Aparência › Responsável mostra ou oculta o nome no topo
+  (`appearance.showResponsible`, segue rascunho → publicação; vitrines antigas continuam mostrando). Oculto, o
+  nome sai também da resposta pública da vitrine. A lista da equipe é configurada à parte.
+- **Confirmação de e-mail no cadastro:** não fazer.
+- **Registros de QA em produção:** manter, não apagar.

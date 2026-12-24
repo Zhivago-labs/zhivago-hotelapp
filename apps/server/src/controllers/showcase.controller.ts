@@ -126,7 +126,7 @@ export async function buildShowcaseView(org: OrgPublic, config: ShowcaseConfig, 
       verified: org.verified,
       since: org.createdAt.toISOString(),
       description: org.description?.trim() || null,
-      responsible: owner ? { name: owner.user.name, avatar: owner.user.avatar } : null,
+      responsible: owner && config.appearance.showResponsible ? { name: owner.user.name, avatar: owner.user.avatar } : null,
     },
     slug: opts.slug,
     canonicalPath: opts.slug && opts.published ? `/i/${opts.slug}` : null,
@@ -236,6 +236,8 @@ async function editorPayload(organizationId: string) {
   const fallback = defaultShowcaseConfig({ coverUrl: org.coverUrl, activeMemberIds: members.map((m) => m.id) });
   const draft = readShowcaseConfig(row?.draft) ?? fallback;
   const published = readShowcaseConfig(row?.published);
+  // Sempre no painel, mesmo oculto na página: a prévia precisa do nome para mostrá-lo de volta.
+  const responsible = members.find((m) => m.role === 'OWNER');
   const [preview, listings] = await Promise.all([
     buildShowcaseView(org, draft, { isDefault: false, slug: row?.slugPublished ? row.slug : null, published: !!published }),
     prisma.listing.findMany({
@@ -257,6 +259,7 @@ async function editorPayload(organizationId: string) {
     organization: {
       id: org.id, name: org.name, logo: org.logo, description: org.description, publicLocation: org.publicLocation,
       phone: org.phone, email: org.email, whatsapp: org.whatsapp, businessHours: org.businessHours, coverUrl: org.coverUrl,
+      responsible: responsible ? { name: responsible.user.name, avatar: responsible.user.avatar } : null,
     },
     options: {
       listings: listings.map((l) => ({

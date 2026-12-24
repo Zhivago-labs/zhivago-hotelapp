@@ -76,6 +76,30 @@ try {
   assert.equal(editor.body.options.listings.length, 0, 'o editor carrega metadados apenas dos destaques salvos');
   const base = editor.body.draft;
 
+  // ── Nome do responsável no topo ──────────────────────────────────────────────────────────
+  assert.equal(legacy.body.organization.responsible.name, ownerA.name, 'padrão mostra o responsável');
+  assert.equal(base.appearance.showResponsible, true);
+  {
+    const put = (config: object, baseVersion: number) => call(ownerEmpty, 'PUT', '/organizations/showcase/draft', { config, slug: null, baseVersion });
+    const pub = (baseVersion: number) => call(ownerEmpty, 'POST', '/organizations/showcase/publish', { baseVersion });
+    const page = () => call(null, 'GET', `/public/showcases/by-user/${ownerEmpty.id}`);
+    const start = (await call(ownerEmpty, 'GET', '/organizations/showcase')).body.draft;
+    const { showResponsible: _omitted, ...oldAppearance } = start.appearance;
+    const old = await put({ ...start, appearance: oldAppearance, teamMemberIds: [] }, 0);
+    assert.equal(old.status, 200, 'configuração sem a opção continua aceita');
+    assert.equal(old.body.draft.appearance.showResponsible, true);
+    const hidden = await put({ ...start, appearance: { ...start.appearance, showResponsible: false }, teamMemberIds: [] }, 1);
+    assert.equal(hidden.status, 200, JSON.stringify(hidden.body));
+    assert.equal(hidden.body.preview.organization.responsible, null);
+    assert.equal(hidden.body.organization.responsible.name, ownerEmpty.name, 'painel ainda sabe o nome');
+    assert.equal((await page()).body.organization.responsible.name, ownerEmpty.name, 'rascunho não muda a página');
+    assert.equal((await pub(2)).status, 200);
+    const after = await page();
+    assert.equal(after.body.organization.responsible, null);
+    assert.ok(!after.raw.includes(ownerEmpty.name), 'nome oculto não vai nem na resposta');
+    await prisma.organizationShowcase.delete({ where: { organizationId: orgEmpty.id } });
+  }
+
   // ── Vínculos só da própria empresa ───────────────────────────────────────────────────────
   const save = (u: { id: string }, config: object, slug: string | null, baseVersion: number) => call(u, 'PUT', '/organizations/showcase/draft', { config, slug, baseVersion });
   let r = await save(ownerA, { ...base, featuredListingIds: [b1.id] }, null, 0);
